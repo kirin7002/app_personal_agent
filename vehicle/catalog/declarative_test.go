@@ -11,6 +11,27 @@ import (
 	"github.com/kirin7002/app_personal_agent/contract"
 )
 
+func TestBasicControlCatalogKeepsBusinessToolNames(t *testing.T) {
+	svc, err := NewBasicControlService(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := svc.ListCapabilities("VCL_BASIC")
+	if len(caps) != 19 {
+		t.Fatalf("expected 19 basic control tools, got %d", len(caps))
+	}
+	for _, cap := range caps {
+		if cap.MCPTool != contract.DispatchVehicleCommand || cap.Tool != cap.DownstreamTool {
+			t.Fatalf("unexpected dispatch mapping for %s.%s: %+v", cap.Device, cap.Tool, cap)
+		}
+	}
+	for _, excluded := range []string{"timed_charge_ctrl", "timed_bat_heat_ctrl", "vehicle_prep_ctrl"} {
+		if _, _, err := svc.LookupByDownstreamTool("VCL_BASIC", excluded); err == nil {
+			t.Fatalf("%s is outside the basic control catalog", excluded)
+		}
+	}
+}
+
 func TestBusinessMCPCatalogCoversAll31ToolsAnd26Enabled(t *testing.T) {
 	svc, err := NewBusinessMCPService(nil)
 	if err != nil {
@@ -148,9 +169,9 @@ func TestBusinessMCPComplexValidationRules(t *testing.T) {
 		t.Fatalf("expected nested ac.temperature bound rejection, got %v", err)
 	}
 	if _, _, err := svc.ValidateMutation("V1", prepOp, map[string]any{
-		"start_time": "08:00",
-		"days":       "2026-11-29",
-		"ac":         map[string]any{"power": "on", "temperature": "24"},
+		"start_time":   "08:00",
+		"days":         "2026-11-29",
+		"ac":           map[string]any{"power": "on", "temperature": "24"},
 		"seat_setting": map[string]any{"left_front": "3"},
 	}, true); err != nil {
 		t.Fatalf("expected valid nested vehicle_prep_ctrl, got %v", err)

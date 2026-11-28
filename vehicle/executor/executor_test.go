@@ -42,6 +42,7 @@ func TestAcceptedDuplicateAndOutOfOrderReceipts(t *testing.T) {
 	tel := catalog.NewMemoryTelemetry()
 	cat := catalog.NewService(tel)
 	store := tasks.NewMemoryStore(tasks.NewCatalogValidator(cat))
+	store.Now = func() time.Time { return now }
 	sim := NewSimulatedChannel(tel)
 	sim.Mode = SimAcceptedOnly
 	sim.Caps.SupportsStatusQuery = false
