@@ -138,8 +138,8 @@ func (m *MemoryStore) ReadTurnProgress(_ context.Context, scope contract.Scope, 
 	if !ok {
 		return contract.TaskProgress{}, contract.ErrTurnHasNoWrite
 	}
-	if count := len(wr.Result.Commands); count > 0 {
-		return contract.TaskProgress{Status: contract.PendingDispatch, BatchSize: count}, nil
+	if len(wr.Result.Commands) > 0 {
+		return batchProgress(wr.Result.Commands), nil
 	}
 	task, exists := m.tasks[wr.TaskID]
 	if !exists {

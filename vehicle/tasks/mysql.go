@@ -135,8 +135,12 @@ func (s *MySQLStore) ReadTurnProgress(ctx context.Context, scope contract.Scope,
 	if err != nil {
 		return contract.TaskProgress{}, err
 	}
-	if count, err := batchSize(batchJSON); err != nil || count > 0 {
-		return contract.TaskProgress{Status: contract.PendingDispatch, BatchSize: count}, err
+	commands, err := batchCommands(batchJSON)
+	if err != nil {
+		return contract.TaskProgress{}, err
+	}
+	if len(commands) > 0 {
+		return batchProgress(commands), nil
 	}
 	return contract.TaskProgress{
 		TaskID:    taskID,
@@ -673,11 +677,11 @@ func (s *MySQLStore) ClaimNextCommand(ctx context.Context, workerID string, leas
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		cmd             OutboxCommand
-		status          string
-		paramsJSON      []byte
-		leaseUntil      sql.NullTime
-		dispatchedAt    sql.NullTime
+		cmd          OutboxCommand
+		status       string
+		paramsJSON   []byte
+		leaseUntil   sql.NullTime
+		dispatchedAt sql.NullTime
 	)
 	err = tx.QueryRowContext(ctx, `
 		SELECT command_id, task_id, user_id, session_id, vehicle_id, request_id,

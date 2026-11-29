@@ -166,11 +166,12 @@ type TurnHandler interface {
 
 // TaskProgress is read from Go's task store for the current turn before authorizing speech.
 type TaskProgress struct {
-	TaskID    string `json:"task_id"`
-	CommandID string `json:"command_id,omitempty"`
-	Status    Status `json:"status"`
-	Question  string `json:"question,omitempty"`
-	BatchSize int    `json:"batch_size,omitempty"`
+	TaskID       string   `json:"task_id"`
+	CommandID    string   `json:"command_id,omitempty"`
+	Status       Status   `json:"status"`
+	Question     string   `json:"question,omitempty"`
+	BatchSize    int      `json:"batch_size,omitempty"`
+	BatchTaskIDs []string `json:"-"`
 }
 
 // ErrTurnHasNoWrite indicates that a turn currently has no persisted task write.

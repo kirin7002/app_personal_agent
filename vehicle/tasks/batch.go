@@ -39,15 +39,30 @@ func registeredBatch(items []contract.TaskResult) contract.TaskResult {
 	}
 }
 
-func batchSize(raw []byte) (int, error) {
+func batchCommands(raw []byte) ([]contract.TaskResult, error) {
 	if len(raw) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	var result contract.TaskResult
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return len(result.Commands), nil
+	return result.Commands, nil
+}
+
+func batchSize(raw []byte) (int, error) {
+	commands, err := batchCommands(raw)
+	return len(commands), err
+}
+
+func batchProgress(commands []contract.TaskResult) contract.TaskProgress {
+	ids := make([]string, 0, len(commands))
+	for _, item := range commands {
+		ids = append(ids, item.TaskID)
+	}
+	return contract.TaskProgress{
+		Status: contract.PendingDispatch, BatchSize: len(commands), BatchTaskIDs: ids,
+	}
 }
 
 type batchSQLStore interface {

@@ -1183,6 +1183,11 @@ h1 {
   white-space: nowrap;
 }
 
+#recentTasksList .turn-status.partially_completed {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
 .panel-card-head strong {
   font-size: 11px;
   color: #2f4a3c;

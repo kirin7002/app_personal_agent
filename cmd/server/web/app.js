@@ -9,6 +9,7 @@ const STATUS_LABELS = {
   pending_dispatch: '待下发',
   executing: '执行中',
   completed: '已完成',
+  partially_completed: '部分完成',
   failed: '未完成',
   expired: '已过期',
   result_unknown: '待确认',
@@ -730,6 +731,17 @@ function readSignal(signals, name) {
   return { available, value, sampledAt };
 }
 
+function recentTaskTitle(task) {
+  const { device, tool } = task.operation || {};
+  const capability = state.capabilities.find(cap => cap.device === device && cap.tool === tool);
+  return capability?.title || (device && tool ? `${device}.${tool}` : '车辆任务');
+}
+
+function recentStatusBadge(status) {
+  const label = { pending_reply: '待补充', failed: '执行失败' }[status] || STATUS_LABELS[status] || status;
+  return el('span', `turn-status ${status}`, label);
+}
+
 function renderRecentTasks(now = Date.now()) {
   const list = $('recentTasksList');
   $('recentTasksCount').textContent = String(state.recentTasks.length);
@@ -740,15 +752,18 @@ function renderRecentTasks(now = Date.now()) {
   }
 
   for (const task of state.recentTasks) {
-    const { device, tool } = task.operation || {};
-    const capability = state.capabilities.find((cap) => cap.device === device && cap.tool === tool);
-    const title = capability?.title || (device && tool ? `${device}.${tool}` : '车辆任务');
+    const actions = Array.isArray(task.commands) ? task.commands : [];
+    const title = actions.length > 1 ? `组合指令 · ${actions.length} 项` : recentTaskTitle(task);
     const status = task.status === 'pending_reply' && Date.parse(task.expires_at) <= now ? 'expired' : task.status;
-    const label = { pending_reply: '待补充', failed: '执行失败' }[status] || STATUS_LABELS[status] || status;
     const card = el('div', 'panel-card');
     const head = el('div', 'panel-card-head');
-    head.append(el('strong', '', title), el('span', `turn-status ${status}`, label));
+    head.append(el('strong', '', title), recentStatusBadge(status));
     card.append(head);
+    for (const action of actions) {
+      const row = el('div', 'panel-card-head panel-card-sub');
+      row.append(el('span', '', recentTaskTitle(action)), recentStatusBadge(action.status));
+      card.append(row);
+    }
     if (status === 'pending_reply' && task.question) {
       card.append(el('div', 'panel-card-sub', task.question));
     }

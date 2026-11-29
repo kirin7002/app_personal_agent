@@ -196,8 +196,12 @@ func (s *SQLiteStore) ReadTurnProgress(ctx context.Context, scope contract.Scope
 	if err != nil {
 		return contract.TaskProgress{}, err
 	}
-	if count, err := batchSize(batchJSON); err != nil || count > 0 {
-		return contract.TaskProgress{Status: contract.PendingDispatch, BatchSize: count}, err
+	commands, err := batchCommands(batchJSON)
+	if err != nil {
+		return contract.TaskProgress{}, err
+	}
+	if len(commands) > 0 {
+		return batchProgress(commands), nil
 	}
 	return contract.TaskProgress{
 		TaskID:    taskID,
@@ -682,10 +686,10 @@ func (s *SQLiteStore) ListTasks(ctx context.Context, scope contract.Scope, input
 
 func (s *SQLiteStore) GetTask(ctx context.Context, scope contract.Scope, taskID string) (TaskRecord, error) {
 	var (
-		rec                                          TaskRecord
-		status, knownJSON, missingJSON               string
-		cmdID, expiresStr                            sql.NullString
-		createdStr, updatedStr                       string
+		rec                            TaskRecord
+		status, knownJSON, missingJSON string
+		cmdID, expiresStr              sql.NullString
+		createdStr, updatedStr         string
 	)
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT task_id, user_id, session_id, vehicle_id, device, tool, status, version,
@@ -747,10 +751,10 @@ func (s *SQLiteStore) ClaimNextCommand(ctx context.Context, workerID string, lea
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		cmd                                  OutboxCommand
-		status, paramsJSON                   string
-		leaseStr, dispatchedStr              sql.NullString
-		createdStr, updatedStr               string
+		cmd                     OutboxCommand
+		status, paramsJSON      string
+		leaseStr, dispatchedStr sql.NullString
+		createdStr, updatedStr  string
 	)
 	err = tx.QueryRowContext(ctx, `
 		SELECT command_id, task_id, user_id, session_id, vehicle_id, request_id,
@@ -805,10 +809,10 @@ func (s *SQLiteStore) ClaimNextCommand(ctx context.Context, workerID string, lea
 
 func (s *SQLiteStore) GetCommand(ctx context.Context, commandID string) (*OutboxCommand, error) {
 	var (
-		cmd                    OutboxCommand
-		status, paramsJSON     string
+		cmd                     OutboxCommand
+		status, paramsJSON      string
 		leaseStr, dispatchedStr sql.NullString
-		createdStr, updatedStr string
+		createdStr, updatedStr  string
 	)
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT command_id, task_id, user_id, session_id, vehicle_id, request_id,

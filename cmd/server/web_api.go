@@ -4,14 +4,18 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/kirin7002/app_personal_agent/contract"
+	"github.com/kirin7002/app_personal_agent/vehicle/tasks"
 )
 
 //go:embed web
@@ -162,17 +166,11 @@ func (a *demoApp) handleAPIState(w http.ResponseWriter, r *http.Request) {
 		pending = []contract.PendingCandidate{}
 	}
 
-	recent, err := a.taskStore.ListTasks(r.Context(), scope, contract.ListTasksInput{
-		Status: []contract.Status{
-			contract.PendingReply, contract.PendingDispatch, contract.Executing, contract.Completed,
-			contract.Expired, contract.Failed, contract.ResultUnknown,
-		},
-	}, now)
+	recentTasks, err := recentVehicleTasks(r.Context(), a.taskStore, scope, now)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	recentTasks := recent.Tasks[:min(len(recent.Tasks), 6)]
 
 	results, err := a.taskStore.ListVehicleResults(r.Context(), scope, now.Add(-contract.ResultRetention))
 	if err != nil {
@@ -226,6 +224,107 @@ func (a *demoApp) handleAPIState(w http.ResponseWriter, r *http.Request) {
 		"messages":        messages,
 		"process_steps":   processSteps,
 	})
+}
+
+// recentVehicleTasks keeps the panel's limit in user requests, not individual commands.
+func recentVehicleTasks(ctx context.Context, store tasks.Store, scope contract.Scope, now time.Time) ([]contract.TaskResult, error) {
+	const limit = 6
+	recent := make([]contract.TaskResult, 0, limit)
+	seen := make(map[string]bool)
+	input := contract.ListTasksInput{Status: []contract.Status{
+		contract.PendingReply, contract.PendingDispatch, contract.Executing, contract.Completed,
+		contract.Expired, contract.Failed, contract.ResultUnknown,
+	}}
+	for {
+		page, err := store.ListTasks(ctx, scope, input, now)
+		if err != nil {
+			return nil, err
+		}
+		for _, task := range page.Tasks {
+			if seen[task.TaskID] {
+				continue
+			}
+			batch, err := recentTaskBatch(ctx, store, scope, task)
+			if err != nil {
+				return nil, err
+			}
+			if len(batch) == 0 {
+				recent = append(recent, task)
+				seen[task.TaskID] = true
+			} else {
+				recent = append(recent, contract.TaskResult{
+					TaskID: batch[0].TaskID, CreatedAt: batch[0].CreatedAt,
+					Status: recentBatchStatus(batch), Commands: batch,
+				})
+				for _, action := range batch {
+					seen[action.TaskID] = true
+				}
+			}
+			if len(recent) == limit {
+				return recent, nil
+			}
+		}
+		if page.NextCursor == "" {
+			return recent, nil
+		}
+		input.Cursor = page.NextCursor
+	}
+}
+
+func recentTaskBatch(ctx context.Context, store tasks.Store, scope contract.Scope, task contract.TaskResult) ([]contract.TaskResult, error) {
+	if task.CommandID == "" {
+		return nil, nil
+	}
+	command, err := store.GetCommand(ctx, task.CommandID)
+	if err != nil {
+		return nil, err
+	}
+	if command.Scope != scope || command.TaskID != task.TaskID {
+		return nil, fmt.Errorf("task %s has an unrelated vehicle command", task.TaskID)
+	}
+	progress, err := store.ReadTurnProgress(ctx, scope, command.RequestID)
+	if errors.Is(err, contract.ErrTurnHasNoWrite) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(progress.BatchTaskIDs) < 2 || !slices.Contains(progress.BatchTaskIDs, task.TaskID) {
+		return nil, nil
+	}
+	batch := make([]contract.TaskResult, 0, len(progress.BatchTaskIDs))
+	for _, taskID := range progress.BatchTaskIDs {
+		member, err := store.GetTask(ctx, scope, taskID)
+		if err != nil {
+			return nil, err
+		}
+		batch = append(batch, contract.TaskResult{
+			TaskID: member.TaskID, CommandID: member.CommandID,
+			Status: member.Status, Operation: &member.Operation, CreatedAt: &member.CreatedAt,
+		})
+	}
+	return batch, nil
+}
+
+func recentBatchStatus(batch []contract.TaskResult) contract.Status {
+	counts := make(map[contract.Status]int)
+	for _, action := range batch {
+		counts[action.Status]++
+	}
+	switch {
+	case counts[contract.Completed] == len(batch):
+		return contract.Completed
+	case counts[contract.PendingDispatch] == len(batch):
+		return contract.PendingDispatch
+	case counts[contract.Executing]+counts[contract.PendingDispatch] > 0:
+		return contract.Executing
+	case counts[contract.Completed] > 0:
+		return contract.Status("partially_completed")
+	case counts[contract.ResultUnknown] > 0:
+		return contract.ResultUnknown
+	default:
+		return contract.Failed
+	}
 }
 
 // handleStatic serves GET / and GET /static/* from either -web-dir or embedded web/.
