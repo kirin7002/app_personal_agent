@@ -114,6 +114,9 @@ mcp_servers:
     include_tools:
       - create_vehicle_task
       - list_vehicle_tasks
+      - create_scheduled_plan
+      - list_scheduled_plans
+      - update_scheduled_plan
       - dispatch_vehicle_command
       - dispatch_vehicle_batch
       - get_vehicle_status
@@ -204,6 +207,8 @@ HERMES_AGENT_DIR="$HERMES_AGENT_DIR" \
 PYTHONPATH="${HERMES_AGENT_DIR}:${REPO_ROOT}" \
 API_SERVER_KEY="$HERMES_API_KEY" \
 API_SERVER_ENABLED=true \
+VEHICLE_MCP_SERVICE_TOKEN="$VEHICLE_MCP_SERVICE_TOKEN" \
+SCHEDULED_WEATHER_CALLBACK_URL="http://${MCP_LISTEN_ADDR}/internal/scheduled-weather" \
 PYTHONUNBUFFERED=1 \
 PYTHONDONTWRITEBYTECODE=1 \
 "$HERMES_PYTHON" -m hermes.gateway_launcher > "$RUNTIME_DIR/hermes.log" 2>&1 &

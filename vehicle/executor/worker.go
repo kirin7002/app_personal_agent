@@ -59,6 +59,7 @@ type Worker struct {
 	OnEvent        func(contract.VehicleResultEvent)
 	OnStage        func(StageEvent)
 	OnLateEvidence func(LateEvidence)
+	BeforeSend     func(context.Context, contract.VehicleCommand, time.Time) (rejectReason string, err error)
 
 	// CrashBeforeSendOnce and CrashAfterSendOnce are deterministic test hooks
 	// simulating worker process crashes around the vehicle send boundary.
@@ -177,6 +178,15 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	// Persist the send intent under the current lease. Recovery must reconcile
 	// an interrupted send because the transport may already have received it.
 	now = w.now()
+	if w.BeforeSend != nil {
+		reason, err := w.BeforeSend(ctx, cmd.VehicleCommand, now)
+		if err != nil {
+			return true, err
+		}
+		if reason != "" {
+			return true, w.finalizeOutcome(ctx, cmd.CommandID, contract.Failed, reason, "precondition", now)
+		}
+	}
 	started, err := w.Store.BeginCommandSend(ctx, cmd.CommandID, w.WorkerID, cmd.Attempts, now)
 	if err != nil || !started {
 		return true, err

@@ -18,6 +18,7 @@ import (
 
 	"github.com/kirin7002/app_personal_agent/contract"
 	"github.com/kirin7002/app_personal_agent/vehicle/catalog"
+	"github.com/kirin7002/app_personal_agent/vehicle/scheduler"
 	"github.com/kirin7002/app_personal_agent/vehicle/tasks"
 	"github.com/kirin7002/app_personal_agent/vehicle/turns"
 )
@@ -78,7 +79,8 @@ type Config struct {
 	// method (e.g., *turns.SQLiteStore) and falls back to turns.LockWritableTurn (MySQL).
 	LockTurn func(ctx context.Context, tx *sql.Tx, meta contract.TurnMetadata, now time.Time) (contract.TurnContext, error)
 	// Tasks stores vehicle tasks, turn write idempotency, and command outbox (H03).
-	Tasks tasks.Store
+	Tasks     tasks.Store
+	Scheduler *scheduler.Service
 	// Catalog provides schemas, BM25 search, telemetry status, and manual retrieval (H06).
 	Catalog *catalog.Service
 	// Now overrides clock for deterministic testing.
@@ -193,10 +195,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Result:  map[string]any{},
 		})
 	case "tools/list":
+		definitions := ToolDefinitions()
+		if s.cfg.Scheduler != nil {
+			definitions = append(definitions, scheduledToolDefinitions()...)
+		}
 		writeJSON(w, http.StatusOK, jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": ToolDefinitions()},
+			Result:  map[string]any{"tools": definitions},
 		})
 	case "tools/call":
 		res := s.handleToolCall(r.Context(), r.Header, req.Params)
@@ -234,7 +240,7 @@ func (s *Server) handleToolCall(ctx context.Context, hdr http.Header, rawParams 
 		auditBase = ToolAuditEvent{
 			CallID:    "mcp:" + params.Name + ":" + strconv.FormatUint(seq, 10),
 			ToolName:  params.Name,
-			IsWrite:   params.Name == contract.CreateVehicleTask || params.Name == contract.DispatchVehicleCommand || params.Name == contract.DispatchVehicleBatch,
+			IsWrite:   params.Name == contract.CreateVehicleTask || params.Name == contract.DispatchVehicleCommand || params.Name == contract.DispatchVehicleBatch || params.Name == scheduler.CreateTool || params.Name == scheduler.UpdateTool,
 			StartedAt: startedAt,
 			Arguments: sanitizeAuditMap(params.Arguments),
 		}
@@ -294,6 +300,9 @@ func (s *Server) handleToolCall(ctx context.Context, hdr http.Header, rawParams 
 	if err != nil {
 		return finishAudit(errorResult(err))
 	}
+	if strings.HasPrefix(meta.HermesSessionID, "scheduled-") {
+		return finishAudit(errorResult(&contract.BusinessError{Code: contract.TurnContextInvalid, Message: "scheduled Hermes runs are weather-only"}))
+	}
 	if s.cfg.Turns == nil || s.cfg.Tasks == nil || s.cfg.Catalog == nil {
 		return finishAudit(errorResult(&contract.BusinessError{
 			Code:      contract.CapabilityUnavailable,
@@ -314,7 +323,19 @@ func (s *Server) handleToolCall(ctx context.Context, hdr http.Header, rawParams 
 		s.cfg.OnToolCall(runningEv)
 	}
 
+	if s.cfg.Scheduler != nil && (params.Name == contract.CreateVehicleTask || params.Name == contract.DispatchVehicleCommand || params.Name == contract.DispatchVehicleBatch) {
+		turn, err := s.cfg.Turns.ResolveTurn(ctx, meta, now)
+		if err != nil {
+			return finishAudit(errorResult(err))
+		}
+		if scheduler.Intent(turn.FinalTranscript.Text) {
+			return finishAudit(errorResult(scheduler.Invalid("conditional scheduling must use the scheduled plan tool")))
+		}
+	}
+
 	switch params.Name {
+	case scheduler.CreateTool, scheduler.ListTool, scheduler.UpdateTool:
+		return finishAudit(s.callScheduledTool(ctx, params.Name, meta, params.Arguments, now))
 	case contract.CreateVehicleTask:
 		return finishAudit(s.callWriteTool(ctx, meta, params.Arguments, false, now))
 	case contract.DispatchVehicleCommand:

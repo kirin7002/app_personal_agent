@@ -1071,7 +1071,8 @@ func (s *SQLiteStore) listVehicleEvents(ctx context.Context, scope contract.Scop
 		SELECT e.event_id, e.user_id, e.session_id, e.vehicle_id, e.device, e.tool, e.request_id, e.task_id, e.command_id, e.status, e.occurred_at, w.result_json, c.params_json
 		FROM vehicle_result_events e
 		LEFT JOIN vehicle_turn_writes w ON w.scope_key = e.scope_key AND w.request_id = e.request_id AND w.operation_kind = ?
-		LEFT JOIN vehicle_command_outbox c ON c.command_id = e.command_id AND w.request_id IS NOT NULL
+		LEFT JOIN vehicle_command_outbox c ON c.command_id = e.command_id
+		    AND (w.request_id IS NOT NULL OR (e.device = 'hvac' AND e.tool IN ('set_power', 'ac_ctrl')))
 		WHERE e.scope_key = ? AND e.occurred_at >= ? AND (e.status IN (?, ?)) = ?
 		ORDER BY e.occurred_at ASC, e.event_id ASC`,
 		OpKindDispatchBatch, scopeKey(scope), formatSQLiteTime(cutoff), contract.DispatchAccepted, contract.DispatchRejected, dispatch,
@@ -1097,7 +1098,7 @@ func (s *SQLiteStore) listVehicleEvents(ctx context.Context, scope contract.Scop
 		}
 		ev.Status = contract.Status(status)
 		ev.OccurredAt, _ = parseSQLiteTime(occurredStr)
-		if err := setBatchEventDetails(&ev, batchJSON, paramsJSON); err != nil {
+		if err := setEventDetails(&ev, batchJSON, paramsJSON); err != nil {
 			return nil, err
 		}
 		out = append(out, ev)

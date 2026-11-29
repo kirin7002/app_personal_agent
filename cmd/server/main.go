@@ -30,6 +30,7 @@ import (
 	"github.com/kirin7002/app_personal_agent/vehicle/executor"
 	"github.com/kirin7002/app_personal_agent/vehicle/mcp"
 	"github.com/kirin7002/app_personal_agent/vehicle/runs"
+	"github.com/kirin7002/app_personal_agent/vehicle/scheduler"
 	"github.com/kirin7002/app_personal_agent/vehicle/tasks"
 	"github.com/kirin7002/app_personal_agent/vehicle/turns"
 	"github.com/kirin7002/app_personal_agent/voice/gateway"
@@ -168,6 +169,7 @@ type demoApp struct {
 	simChannel    *executor.SimulatedChannel
 	worker        *executor.Worker
 	expiryWorker  *tasks.ExpiryWorker
+	scheduled     *scheduler.Service
 	events        *EventBus
 	sessions      *sessionStore
 	publicHandler http.Handler
@@ -264,6 +266,12 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 		taskStore = tasks.NewSQLiteStore(db, validator)
 	}
 
+	planStore, err := scheduler.Open(ctx, db, storageKind == "mysql")
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
 	eventBus := NewEventBus(defaultEventRingCapacity)
 	eventBus.AddSecrets(cfg.HermesAPIKey, cfg.MCPServiceToken, cfg.DemoAuthToken, cfg.DashScopeAPIKey, cfg.MySQLDSN, cfg.BusinessMCPToken, cfg.ReceiptWebhookToken)
 
@@ -353,11 +361,26 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 		}
 	}
 
+	scheduled := &scheduler.Service{
+		Store: planStore, Runs: hermesClient, Tasks: taskStore, Validator: validator,
+		VehicleState: func(_ context.Context, scope contract.Scope) (bool, bool) {
+			// The demo has one durable configured binding. The real business MCP
+			// has no vehicle presence API yet, so it cannot confirm availability.
+			bound := scope.UserID == cfg.DemoUserID && scope.VehicleID == cfg.DemoVehicleID
+			return bound, bound && simChannel != nil
+		},
+		OnCommand: func(string) { worker.Notify() },
+		OnError:   func(err error) { logger.Warn("scheduled task error", "error", err) },
+	}
+	turnService.ScheduledReply = scheduled.CreateReply
+	worker.BeforeSend = scheduled.BeforeSend
+
 	mcpServer := mcp.NewServer(mcp.Config{
 		ServiceToken:      cfg.MCPServiceToken,
 		RequireMeta:       true,
 		Turns:             turnStore,
 		Tasks:             taskStore,
+		Scheduler:         scheduled,
 		Catalog:           cat,
 		OnToolCall:        eventBus.HandleMCPToolEvent,
 		OnCommandEnqueued: func(string) { worker.Notify() },
@@ -418,6 +441,7 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 		simChannel:   simChannel,
 		worker:       worker,
 		expiryWorker: expiryWorker,
+		scheduled:    scheduled,
 		events:       eventBus,
 		sessions:     newSessionStore(),
 		voiceEnabled: voiceEnabled,
@@ -480,6 +504,7 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 
 	mcpMux := http.NewServeMux()
 	mcpMux.Handle("/mcp", mcpServer)
+	mcpMux.Handle(scheduler.WeatherCallbackPath, scheduled.WeatherHandler(cfg.MCPServiceToken))
 	mcpMux.HandleFunc("/healthz", app.handleHealth)
 	app.mcpHandler = mcpMux
 
@@ -496,7 +521,11 @@ func (a *demoApp) Close() error {
 func (a *demoApp) startBackground(ctx context.Context) func() {
 	bgCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		a.scheduled.Run(bgCtx)
+	}()
 	go func() {
 		defer wg.Done()
 		_ = a.worker.Run(bgCtx)

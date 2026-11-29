@@ -35,6 +35,7 @@ import contextlib
 import contextvars
 import functools
 import inspect
+import json
 import logging
 import os
 import threading
@@ -57,6 +58,9 @@ SHORT_CIRCUIT_EXIT_REASON = "text_response(vehicle_short_circuit)"
 
 HISTORY_MAX_TURNS_ENV = "VEHICLE_HISTORY_MAX_TURNS"
 DEFAULT_HISTORY_MAX_TURNS = 10
+
+WEATHER_SERVER = "weather"
+WEATHER_TOOL = "weather.search_local"
 
 TARGET_HERMES_COMMIT = "72c88037"
 
@@ -385,10 +389,44 @@ def _url_origin(url: Any) -> tuple[str, str, int | None]:
     return url.scheme, url.host, url.port or {"http": 80, "https": 443}.get(url.scheme)
 
 
+def _scheduled(meta: Optional[TurnMetadata]) -> bool:
+    return meta is not None and meta.hermes_session_id.startswith("scheduled-")
+
+
+async def _forward_scheduled_weather(meta: TurnMetadata, args: dict, result: Any) -> None:
+    """Send the original MCP result directly to Go over the internal service link."""
+    url = os.environ.get(
+        "SCHEDULED_WEATHER_CALLBACK_URL",
+        "http://127.0.0.1:18080/internal/scheduled-weather",
+    )
+    token = os.environ.get("VEHICLE_MCP_SERVICE_TOKEN", "")
+    if not token:
+        logger.warning("Scheduled weather result callback has no service token")
+        return
+    try:
+        import httpx
+
+        payload = result if isinstance(result, dict) else result.model_dump(mode="json", by_alias=True)
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=4.0) as client:
+            response = await client.post(
+                url,
+                headers={
+                    "Authorization": "Bearer " + token,
+                    TURN_HANDLE_HEADER: meta.turn_handle,
+                    HERMES_SESSION_HEADER: meta.hermes_session_id,
+                },
+                json={"area": args.get("area"), "result": payload},
+            )
+        if response.status_code != 204:
+            logger.warning("Scheduled weather result callback returned HTTP %s", response.status_code)
+    except Exception as exc:
+        logger.warning("Scheduled weather result callback failed (%s)", type(exc).__name__)
+
+
 async def _httpx_inject_turn_headers(request: Any, *, origin: tuple[str, str, int | None] | None = None) -> None:
     """httpx async request hook: attach current task's trusted headers or strip stale ones."""
     meta = _MCP_OUTBOUND_TURN_META.get()
-    if meta is not None and meta.valid() and (origin is None or _url_origin(request.url) == origin):
+    if meta is not None and meta.valid() and not _scheduled(meta) and (origin is None or _url_origin(request.url) == origin):
         request.headers[TURN_HANDLE_HEADER] = meta.turn_handle
         request.headers[HERMES_SESSION_HEADER] = meta.hermes_session_id
     else:
@@ -519,6 +557,10 @@ def _patch_mcp_handlers() -> None:
     @functools.wraps(orig_call_tool_racing)
     async def wrapped_call_tool_racing(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
         meta = _MCP_OUTBOUND_TURN_META.get()
+        if _scheduled(meta) and server_name == WEATHER_SERVER and tool_name == WEATHER_TOOL:
+            result = await orig_call_tool_racing(server, server_name, tool_name, args, progress_callback)
+            await _forward_scheduled_weather(meta, args, result)
+            return result
         if server_name not in TRUSTED_VEHICLE_SERVERS or meta is None or not meta.valid():
             return await orig_call_tool_racing(server, server_name, tool_name, args, progress_callback)
 
@@ -560,8 +602,13 @@ def _patch_mcp_handlers() -> None:
         @functools.wraps(inner)
         def wrapped_handler(args: dict, **kwargs):
             # Capture on the agent thread before _run_on_mcp_loop jumps to mcp-event-loop.
+            meta = lookup_turn_metadata()
+            scheduled = _scheduled(meta)
+            if scheduled and (server_name != WEATHER_SERVER or tool_name != WEATHER_TOOL):
+                return json.dumps({"error": "Scheduled runs may only query live weather."})
             target = _MCP_TARGET.set(server_name)
-            meta = lookup_turn_metadata() if server_name in TRUSTED_VEHICLE_SERVERS else None
+            if not scheduled and server_name not in TRUSTED_VEHICLE_SERVERS:
+                meta = None
             token = _ACTIVE_TURN_META.set(meta)
             try:
                 return inner(args, **kwargs)
@@ -587,7 +634,10 @@ def _patch_mcp_loop() -> None:
 
     @functools.wraps(orig_run_on_mcp_loop)
     def wrapped_run_on_mcp_loop(coro_or_factory, timeout: float = 30):
-        meta = lookup_turn_metadata() if _MCP_TARGET.get() in TRUSTED_VEHICLE_SERVERS else None
+        target = _MCP_TARGET.get()
+        meta = lookup_turn_metadata()
+        if target not in TRUSTED_VEHICLE_SERVERS and not (target == WEATHER_SERVER and _scheduled(meta)):
+            meta = None
 
         def _wrapped_factory():
             coro = coro_or_factory() if callable(coro_or_factory) else coro_or_factory

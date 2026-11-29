@@ -71,6 +71,9 @@ type Service struct {
 	Capabilities contract.CapabilityFinder
 	Progress     contract.ProgressReader
 	Runs         Runner
+
+	// ScheduledReply confirms a persisted plan independently of model prose.
+	ScheduledReply func(context.Context, contract.TurnContext) (string, error)
 	// Instructions supplies the deployed Hermes vehicle prompt.
 	Instructions string
 	// RetryAdmission should match the Hermes client's verified idempotency setting.
@@ -259,7 +262,8 @@ func (s *Service) register(ctx context.Context, turn contract.VehicleTurn) (Reco
 		},
 		Payload: runs.StartRequest{
 			SessionID: hermesSession, Input: turn.FinalTranscript.Text,
-			Instructions: s.Instructions + "\nWhen the user asks what capabilities or vehicle controls you support, answer directly and completely from vehicle_capability_overview WITHOUT calling search_vehicle_capabilities, and never infer unsupported features from candidate_tools. candidate_tools and search_vehicle_capabilities are only for looking up parameter schemas for a specific action. Continue a task only when uniquely matched; ask for a clarification otherwise. Only the vehicle result event confirms completion.\n" + string(instructions),
+			Instructions: s.Instructions + "\nCurrent reference time in UTC: " + now.Format(time.RFC3339) + ".\n" +
+				"When the user asks what capabilities or vehicle controls you support, answer directly and completely from vehicle_capability_overview WITHOUT calling search_vehicle_capabilities, and never infer unsupported features from candidate_tools. candidate_tools and search_vehicle_capabilities are only for looking up parameter schemas for a specific action. Continue a task only when uniquely matched; ask for a clarification otherwise. Only the vehicle result event confirms completion.\n" + string(instructions),
 		},
 		IdempotencyKey: rand.Text(),
 	}
@@ -454,6 +458,16 @@ func (s *Service) reply(ctx context.Context, record Record, run runs.Run, runErr
 	}
 	progress, err := s.Progress.ReadTurnProgress(ctx, binding.Scope, binding.RequestID)
 	if errors.Is(err, contract.ErrTurnHasNoWrite) {
+		if s.ScheduledReply != nil {
+			text, err := s.ScheduledReply(ctx, binding)
+			if err != nil {
+				return emitReply(reply, err)
+			}
+			if text != "" {
+				reply.Text = text
+				return emitReply(reply, nil)
+			}
+		}
 		if runErr != nil {
 			return emitReply(reply, runErr)
 		}

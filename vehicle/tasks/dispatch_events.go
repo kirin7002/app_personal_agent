@@ -23,9 +23,9 @@ func insertBatchDispatchEvent(ctx context.Context, tx *sql.Tx, prefix, commandID
 	return err
 }
 
-func setBatchEventDetails(event *contract.VehicleResultEvent, batchJSON, paramsJSON []byte) error {
+func setEventDetails(event *contract.VehicleResultEvent, batchJSON, paramsJSON []byte) error {
 	count, err := batchSize(batchJSON)
-	if err != nil || count == 0 {
+	if err != nil {
 		return err
 	}
 	event.BatchSize = count

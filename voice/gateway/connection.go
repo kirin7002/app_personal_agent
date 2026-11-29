@@ -759,6 +759,14 @@ func spokenTurnReply(reply contract.SpeechReply) string {
 func vehicleResultText(result contract.VehicleResultEvent) string {
 	switch result.Status {
 	case contract.Completed:
+		if result.Device == "hvac" && (result.Tool == "set_power" || result.Tool == "ac_ctrl") && len(result.Params) == 1 {
+			switch result.Params["power"] {
+			case "on":
+				return "空调打开了。"
+			case "off":
+				return "空调关好了。"
+			}
+		}
 		switch result.Tool {
 		case "close":
 			if result.Device == "window" {

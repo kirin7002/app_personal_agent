@@ -82,6 +82,9 @@ mcp_servers:
     include_tools:
       - create_vehicle_task
       - list_vehicle_tasks
+      - create_scheduled_plan
+      - list_scheduled_plans
+      - update_scheduled_plan
       - dispatch_vehicle_command
       - dispatch_vehicle_batch
       - get_vehicle_status

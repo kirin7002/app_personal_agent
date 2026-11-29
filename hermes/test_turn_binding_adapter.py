@@ -6,7 +6,7 @@ import asyncio
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from hermes import turn_binding_adapter as adapter
 
@@ -76,6 +76,45 @@ class TurnBindingAdapterTests(unittest.IsolatedAsyncioTestCase):
                         adapter._MCP_TARGET.reset(target)
             finally:
                 adapter._ACTIVE_TURN_META.reset(binding)
+
+    async def test_scheduled_weather_forwards_raw_result_without_leaking_headers(self) -> None:
+        tools = ModuleType("tools")
+        handlers = ModuleType("tools.mcp_tool_handlers")
+        loop = ModuleType("tools.mcp_tool_loop")
+        result = {"structuredContent": {"city": "杭州", "temperature_c": 18}}
+        original = AsyncMock(return_value=result)
+        handlers._call_tool_racing_stdio_death = original
+        handlers._make_tool_handler = lambda *args, **kwargs: lambda request, **opts: "dispatched"
+        loop._run_on_mcp_loop = lambda factory, timeout=30: factory()
+        tools.mcp_tool_handlers = handlers
+        tools.mcp_tool_loop = loop
+        modules = {
+            "tools": tools,
+            "tools.mcp_tool_handlers": handlers,
+            "tools.mcp_tool_loop": loop,
+        }
+        with patch.dict(sys.modules, modules), patch.object(adapter, "_forward_scheduled_weather", new_callable=AsyncMock) as forward:
+            adapter._patch_mcp_handlers()
+            adapter._patch_mcp_loop()
+            meta = adapter.TurnMetadata("TH-SCHEDULED", "scheduled-plan-run")
+            inbound = adapter._ACTIVE_TURN_META.set(meta)
+            target = adapter._MCP_TARGET.set("weather")
+            try:
+                async def lookup():
+                    request = SimpleNamespace(headers={})
+                    await adapter._httpx_inject_turn_headers(request)
+                    self.assertEqual(request.headers, {})
+                    return await handlers._call_tool_racing_stdio_death(
+                        None, "weather", "weather.search_local", {"area": "杭州"}
+                    )
+
+                self.assertEqual(await loop._run_on_mcp_loop(lookup), result)
+                forward.assert_awaited_once_with(meta, {"area": "杭州"}, result)
+                blocked = handlers._make_tool_handler("vehicle", "dispatch_vehicle_command", 10)
+                self.assertIn("may only query live weather", blocked({}))
+            finally:
+                adapter._MCP_TARGET.reset(target)
+                adapter._ACTIVE_TURN_META.reset(inbound)
 
     async def test_redirect_does_not_reintroduce_vehicle_headers(self) -> None:
         token = adapter._MCP_OUTBOUND_TURN_META.set(adapter.TurnMetadata("TH-LOCAL", "SESSION-LOCAL"))

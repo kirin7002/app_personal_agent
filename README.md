@@ -27,6 +27,10 @@ export HERMES_AGENT_DIR="/path/to/hermes-agent"
 
 Hermes 同时接入百炼联网搜索 `WebSearch` 和天气 `market-cmgjmcp00074931`，使用 `DASHSCOPE_API_KEY` 鉴权。在车控页面可以问「联网搜索阿里云百炼 MCP 官方文档」或「查一下杭州现在的天气」。天气工具查询指定地点的实时天气，预报走联网搜索。 [百炼 MCP 外部调用](https://docs.bailian.console.aliyun.com/zh/model-studio/mcp-external-calls)
 
+条件定时车控支持一次、每天、每周的计划。可说「明早八点，杭州低于二十度就开空调」，然后用「查一下我的定时任务」查看计划及最近一次执行。计划和执行记录保存在当前数据库。识别侧连接原车控 MCP，到点由 Go 启动独立 Hermes Run 查实时天气。模拟车辆通道可用于测试创建、触发、车控与回执。
+
+通过 `scripts/start-demo.sh` 启动会自动配置内部天气回传地址。手动运行 Hermes 时需要设置 `VEHICLE_MCP_SERVICE_TOKEN` 和 `SCHEDULED_WEATHER_CALLBACK_URL`，后者指向 Go 内部监听的 `/internal/scheduled-weather`。日程只采用天气工具返回的带地点、温度和观测时间的实况。真实车控通道需要提供可信的车辆在线状态后才能执行定时车控。MySQL 使用限制 DDL 权限的运行账户时，先应用 [定时任务表](vehicle/scheduler/schema.sql)。
+
 ### 2. 文字接口体验（两轮关窗）
 
 ```bash
