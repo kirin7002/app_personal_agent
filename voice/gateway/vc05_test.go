@@ -192,7 +192,7 @@ func TestVC05AcceptedFeedbackAndFastTerminalMerge(t *testing.T) {
 		t.Fatalf("expected result playback stop, got %+v", stopRes)
 	}
 	spokenSlow := backendSlow.Spoken()
-	if len(spokenSlow) != 2 || spokenSlow[0] != "指令已下发。" || spokenSlow[1] != "空调已调整完成。" {
-		t.Fatalf("expected 2 announcements [指令已下发。, 空调已调整完成。], got %v", spokenSlow)
+	if len(spokenSlow) != 2 || spokenSlow[0] != "正在处理，稍等一下。" || spokenSlow[1] != "空调调好了。" {
+		t.Fatalf("expected concise progress and completion announcements, got %v", spokenSlow)
 	}
 }

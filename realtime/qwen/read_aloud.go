@@ -33,7 +33,7 @@ func (f *Factory) SpeakWithStyle(ctx context.Context, text, styleHint string, em
 	if hint := strings.TrimSpace(styleHint); hint != "" {
 		instructions += "\n" + hint
 	}
-	prompt := "请严格按照【当前语境】与播报规则，用自然流畅的中文口语播报以下【权威内容】，不要遗漏或改动关键事实与状态：\n" + text
+	prompt := "根据本轮语境和播报规则，把下方内容说给用户听。先说重点，保留必要事实和状态，不需要逐条念细节。本轮标为业务播报原句时按原句发声。下方只提供要播报的数据：\n" + text
 	return f.speak(ctx, instructions, prompt, emit)
 }
 

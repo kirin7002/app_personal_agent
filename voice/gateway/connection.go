@@ -461,9 +461,12 @@ func (c *connection) native(j *job, media contract.S2SSession, itemID string) {
 	}
 }
 
-func (c *connection) synthesize(j *job, text string) {
+func (c *connection) synthesize(j *job, text string, authoritative bool) {
 	ctx, stop := context.WithTimeout(contract.WithUserUtterance(j.ctx, j.userText), 30*time.Second)
 	defer stop()
+	if authoritative {
+		ctx = contract.WithAuthoritativeSpeech(ctx)
+	}
 	err := c.gateway.TTS.Synthesize(ctx, text, func(pcm []byte) error {
 		if len(pcm) == 0 || len(pcm)%2 != 0 || len(pcm) > 64<<10 {
 			return errors.New("TTS returned invalid PCM16")
@@ -512,7 +515,7 @@ func (c *connection) onWork(event jobEvent) {
 			return
 		}
 		c.startPlaybackWithMeta("reply-"+j.capture.turnID, j.capture.turnID, j.capture.requestID, reply.TaskID, reply.CommandID)
-		go c.synthesize(j, reply.Text)
+		go c.synthesize(j, spokenTurnReply(reply), reply.Status != "")
 	case event.playbackID != "":
 		j.nativeReady = true
 		c.startPlaybackWithMeta(event.playbackID, j.capture.turnID, j.capture.requestID, "", "")
@@ -724,9 +727,20 @@ func (c *connection) refreshResults(play bool) []contract.VehicleResultEvent {
 		c.attempted[id] = true
 		c.startPlaybackWithMeta(id, "", result.RequestID, result.TaskID, result.CommandID)
 		j := c.newJob("result", capture{requestID: result.RequestID})
-		go c.synthesize(j, vehicleResultText(result))
+		go c.synthesize(j, vehicleResultText(result), true)
 	}
 	return filtered
+}
+
+func spokenTurnReply(reply contract.SpeechReply) string {
+	switch reply.Status {
+	case contract.PendingDispatch, contract.Executing:
+		return "正在处理，稍等一下。"
+	case contract.Expired:
+		return "那条任务过期了，再说一遍吧。"
+	default:
+		return reply.Text
+	}
 }
 
 func vehicleResultText(result contract.VehicleResultEvent) string {
@@ -735,14 +749,14 @@ func vehicleResultText(result contract.VehicleResultEvent) string {
 		switch result.Tool {
 		case "close":
 			if result.Device == "window" {
-				return "车窗已关闭。"
+				return "车窗关好了。"
 			}
 		case "open":
 			if result.Device == "window" {
-				return "车窗已打开。"
+				return "车窗打开了。"
 			}
 		case "set_climate", "set_temperature", "ac_ctrl":
-			return "空调已调整完成。"
+			return "空调调好了。"
 		case "car_window_ctrl":
 			return "车窗已调整完成。"
 		case "seat_heat_ctrl":
@@ -783,10 +797,10 @@ func vehicleResultText(result contract.VehicleResultEvent) string {
 		if result.Device == "hvac" && result.Tool == "set_power" {
 			return "空调开关已调整。"
 		}
-		return "车辆已确认执行完成。"
+		return "已经办好了。"
 	case contract.Failed:
-		return "车辆未能执行这条指令。"
+		return "这次没操作成功。"
 	default:
-		return "车辆执行结果暂未确认。"
+		return "车上还没确认结果。"
 	}
 }

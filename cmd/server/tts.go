@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kirin7002/app_personal_agent/contract"
 	"github.com/kirin7002/app_personal_agent/realtime/qwen"
@@ -91,7 +93,7 @@ type recentSpeechEntry struct {
 }
 
 type qwenReadAloudTTS struct {
-	factory  *qwen.Factory
+	speak    func(context.Context, string, string, func([]byte) error) (string, error)
 	fallback contract.SpeechSynthesizer
 	now      func() time.Time
 
@@ -101,7 +103,7 @@ type qwenReadAloudTTS struct {
 
 func newQwenReadAloudTTS(factory *qwen.Factory, fallback contract.SpeechSynthesizer) *qwenReadAloudTTS {
 	return &qwenReadAloudTTS{
-		factory:  factory,
+		speak:    factory.SpeakWithStyle,
 		fallback: fallback,
 		now:      time.Now,
 	}
@@ -159,35 +161,74 @@ func (t *qwenReadAloudTTS) nextStyleHint(ctx context.Context, text string) strin
 		kept = kept[len(kept)-16:]
 	}
 	t.recent = kept
-	recentTurns := len(kept)
 	t.mu.Unlock()
 
-	if pushyTone && repeatCount >= 1 {
-		return fmt.Sprintf("【当前语境】用户刚才语气比较冲或催促，而且同类问题已是近期第 %d 次反复触发。请在柔和声线底色上自然流露出明显一点的无奈和不耐烦，轻轻回一句嘴，但依然稳妥准确地把关键事实和结果交代清楚；不要套用固定开头词。", repeatCount+1)
+	switch {
+	case pushyTone:
+		return "【当前语境】用户有点着急。语气温和、利落，开口先说现在办到了哪一步。"
+	case repeatCount > 0:
+		return "【当前语境】用户刚听过类似说明。语气像接着上句话说，直接讲还需要的那一点。"
+	default:
+		return "【当前语境】正常交流。像在车里说话，语气放松，直接说重点。"
 	}
-	if pushyTone {
-		return "【当前语境】用户刚才说话语气有些催促或不太客气。可以在柔和声线里带出一点点被催烦了的小不耐烦，但保持礼貌克制，依然认认真真把事情办妥并说清事实；不要用固定套话开头。"
-	}
-	if repeatCount >= 1 {
-		return fmt.Sprintf("【当前语境】同类内容在近期已被反复触发（第 %d 次）。可以自然带出一点被问烦了的轻微不耐烦或无奈，但依然保持柔和声线并准确传达全部关键信息；换一种自然说法，不要重复固定开头词。", repeatCount+1)
-	}
-	if recentTurns >= 4 {
-		return fmt.Sprintf("【当前语境】短时间内已经连续来回沟通了 %d 轮，略显折腾。语气里可以带一丝很轻的嫌麻烦感，但依然靠谱、耐心地把关键信息交代清楚；不要用固定口头禅开头。", recentTurns)
-	}
-	return "【当前语境】普通正常对话。请用柔和、自然、平和干脆的日常口语直接表达重点，不要表现不耐烦，也不要加多余的开头口头禅。"
+}
+
+func shortSpokenText(text string) bool {
+	const maxSpokenRunes = 64
+	return strings.TrimSpace(text) != "" && utf8.RuneCountInString(text) <= maxSpokenRunes &&
+		!strings.ContainsAny(text, "\r\n{}|") && !strings.Contains(text, "```")
+}
+
+func spokenLineKey(text string) string {
+	// Ignore whitespace and trailing sentence marks while keeping conditions and numbers intact.
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, text)
+	return strings.TrimRight(text, "。！？!?")
 }
 
 func (t *qwenReadAloudTTS) Synthesize(ctx context.Context, text string, emit func([]byte) error) error {
 	hint := t.nextStyleHint(ctx, text)
-	emitted := false
-	_, err := t.factory.SpeakWithStyle(ctx, text, hint, func(pcm []byte) error {
-		emitted = true
-		return emit(pcm)
-	})
-	if err != nil && !emitted && t.fallback != nil {
-		return t.fallback.Synthesize(ctx, text, emit)
+	authoritative := contract.IsAuthoritativeSpeech(ctx)
+	if authoritative {
+		hint += "\n【业务播报原句】逐字说出原句，语气自然，不增删或改写词句。"
 	}
-	return err
+
+	// Check the transcript before playing the audio, especially for command states.
+	const maxAudioBytes = 24000 * 2 * 20
+	var audio []byte
+	spoken, err := t.speak(ctx, text, hint, func(pcm []byte) error {
+		if len(audio)+len(pcm) > maxAudioBytes {
+			return errors.New("Qwen voice response is too long")
+		}
+		audio = append(audio, pcm...)
+		return nil
+	})
+	if err == nil && (len(audio) == 0 || strings.TrimSpace(spoken) == "") {
+		err = errors.New("Qwen voice response is missing audio or transcript")
+	}
+	if err == nil && authoritative && spokenLineKey(spoken) != spokenLineKey(text) {
+		err = errors.New("Qwen changed the authoritative speech")
+	}
+	if err == nil && !authoritative && !shortSpokenText(spoken) {
+		err = errors.New("Qwen voice summary is too long or structured")
+	}
+	if err == nil {
+		return emitPCMChunks(audio, 4800, emit)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if t.fallback == nil {
+		return err
+	}
+	if !authoritative && !shortSpokenText(text) {
+		text = "详细结果放在屏幕上了。"
+	}
+	return t.fallback.Synthesize(ctx, text, emit)
 }
 
 // toneTTS is a cross-platform fallback emitting a soft 0.35s 440 Hz 24 kHz mono

@@ -285,7 +285,7 @@ func TestSpeakWithStyleSendsVoicePersonaAndChunksLargePCM(t *testing.T) {
 		}
 		send(t, ctx, c, "response.created", map[string]any{"response": map[string]string{"id": "sp1"}})
 		send(t, ctx, c, "response.audio.delta", map[string]any{"response_id": "sp1", "delta": largePCM})
-		send(t, ctx, c, "response.audio_transcript.done", map[string]any{"response_id": "sp1", "transcript": "好啦好啦，到底要开哪扇窗呀？"})
+		send(t, ctx, c, "response.audio_transcript.done", map[string]any{"response_id": "sp1", "transcript": "想开哪扇窗？"})
 		send(t, ctx, c, "response.done", map[string]any{"response": map[string]string{"id": "sp1", "status": "completed"}})
 	})
 	factory.config.Voice = "anruorou_v3.1"
@@ -308,7 +308,7 @@ func TestSpeakWithStyleSendsVoicePersonaAndChunksLargePCM(t *testing.T) {
 	if gotVoice != "anruorou_v3.1" {
 		t.Fatalf("expected voice anruorou_v3.1, got %q", gotVoice)
 	}
-	if !strings.Contains(gotInstructions, "不耐烦") || !strings.Contains(gotInstructions, repeatHint) {
+	if !strings.Contains(gotInstructions, "细项留在页面") || !strings.Contains(gotInstructions, repeatHint) {
 		t.Fatalf("expected persona and repeat hint in instructions, got %q", gotInstructions)
 	}
 	if chunkCount != 2 || totalBytes != len(largePCM) {
