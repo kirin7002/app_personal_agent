@@ -314,6 +314,7 @@ func TestDualSSEChannelsTwoTurnWindowClose(t *testing.T) {
 		DemoAuthToken:   demoToken,
 		DemoUserID:      "demo-user",
 		DemoVehicleID:   "sim-car",
+		CatalogMode:     "demo",
 		PromptFile:      filepath.Join("..", "..", "hermes", "prompts", "vehicle_system_prompt.md"),
 		SimMode:         "auto_complete",
 		TTSMode:         "tone",

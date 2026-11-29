@@ -83,8 +83,10 @@ CAR_SIM_TOKEN=demo-token go run ./cmd/car-sim \
 | `VEHICLE_MCP_SERVICE_TOKEN` | 必填 | Go MCP 服务间鉴权 Token |
 | `DEMO_AUTH_TOKEN` | `demo-token` | Demo 端调用 `/voice/*` 与 `/debug/*` 的 Bearer Token |
 | `DASHSCOPE_API_KEY` | 可选 | 配置后启用 `/voice/audio`（未配置时仅启用文字接口） |
+| `CATALOG_MODE` | `basic` | 车控能力目录：`basic`（默认 19 项基础车控，含全车 `car_window_ctrl`）/ `demo`（6 项单窗演示）/ `business`（全量 31 项） |
 | `SIM_MODE` | `auto_complete` | 模拟车辆模式：`auto_complete` / `accepted_only` / `retryable_once` / `rejected` |
-| `TTS_MODE` | `auto` | 播报 TTS：`auto`（macOS 用 `say`，其余回退 `tone`）/ `say` / `qwen` / `tone` |
+| `TTS_MODE` | `auto`（脚本默认 `qwen`） | 播报 TTS：`qwen`（固定 Qwen 音色）/ `auto` / `say` / `tone` |
+| `DASHSCOPE_VOICE` | `longanlingxin_v3.1` | 固定的 Qwen Realtime 播报音色 |
 
 ## 运行测试
 

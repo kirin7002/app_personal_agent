@@ -13,8 +13,10 @@
 #   SQLITE_PATH         SQLite database path (default: ./data/vehicle-demo.sqlite)
 #   DEMO_AUTH_TOKEN     Demo Bearer token for /voice/* and car-sim (default: demo-token)
 #   SIM_MODE            Simulated vehicle mode: auto_complete|accepted_only (default: auto_complete)
-#   TTS_MODE            TTS mode: auto|say|qwen|tone (default: auto)
+#   TTS_MODE            TTS mode: auto|say|qwen|tone (default: qwen)
 #   DASHSCOPE_VOICE     Pinned Qwen Realtime voice timbre (default: longanlingxin_v3.1)
+#   CATALOG_MODE        Vehicle capability catalog mode: basic|demo|business (default: basic)
+#   VEHICLE_HISTORY_MAX_TURNS  Max historical user turns passed to Hermes (default: 10)
 
 set -euo pipefail
 
@@ -27,9 +29,10 @@ HERMES_PORT="${HERMES_PORT:-8642}"
 SQLITE_PATH="${SQLITE_PATH:-$REPO_ROOT/data/vehicle-demo.sqlite}"
 DEMO_AUTH_TOKEN="${DEMO_AUTH_TOKEN:-demo-token}"
 SIM_MODE="${SIM_MODE:-auto_complete}"
-TTS_MODE="${TTS_MODE:-auto}"
+TTS_MODE="${TTS_MODE:-qwen}"
 DASHSCOPE_VOICE="${DASHSCOPE_VOICE:-longanlingxin_v3.1}"
-CATALOG_MODE="${CATALOG_MODE:-demo}"
+CATALOG_MODE="${CATALOG_MODE:-basic}"
+VEHICLE_HISTORY_MAX_TURNS="${VEHICLE_HISTORY_MAX_TURNS:-10}"
 
 VEHICLE_MCP_SERVICE_TOKEN="${VEHICLE_MCP_SERVICE_TOKEN:-demo-mcp-service-token}"
 HERMES_API_KEY="${HERMES_API_KEY:-demo-hermes-api-key}"
@@ -212,6 +215,7 @@ API_SERVER_KEY="$HERMES_API_KEY" \
 API_SERVER_ENABLED=true \
 VEHICLE_MCP_SERVICE_TOKEN="$VEHICLE_MCP_SERVICE_TOKEN" \
 SCHEDULED_WEATHER_CALLBACK_URL="http://${MCP_LISTEN_ADDR}/internal/scheduled-weather" \
+VEHICLE_HISTORY_MAX_TURNS="$VEHICLE_HISTORY_MAX_TURNS" \
 PYTHONUNBUFFERED=1 \
 PYTHONDONTWRITEBYTECODE=1 \
 "$HERMES_PYTHON" -m hermes.gateway_launcher > "$RUNTIME_DIR/hermes.log" 2>&1 &

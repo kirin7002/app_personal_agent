@@ -319,8 +319,9 @@ func testScheduledPlanFromUtteranceToVehicleReceipt(t *testing.T, mysqlDSN strin
 		SQLitePath: filepath.Join(t.TempDir(), "scheduled.sqlite"), HermesURL: hermes.URL, MySQLDSN: mysqlDSN,
 		HermesAPIKey: hermesKey, MCPServiceToken: mcpToken, DemoAuthToken: demoToken,
 		DemoUserID: scope.UserID, DemoVehicleID: scope.VehicleID,
-		PromptFile: filepath.Join("..", "..", "hermes", "prompts", "vehicle_system_prompt.md"),
-		SimMode:    "accepted_only", TTSMode: "tone",
+		CatalogMode: "demo",
+		PromptFile:  filepath.Join("..", "..", "hermes", "prompts", "vehicle_system_prompt.md"),
+		SimMode:     "accepted_only", TTSMode: "tone",
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)

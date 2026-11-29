@@ -104,7 +104,7 @@ func parseConfig() config {
 	flag.StringVar(&cfg.DemoAuthToken, "demo-token", envOr("DEMO_AUTH_TOKEN", envOr("CAR_SIM_TOKEN", "demo-token")), "Demo Bearer token for /voice/* and /debug/*")
 	flag.StringVar(&cfg.DemoUserID, "demo-user", envOr("DEMO_USER_ID", "demo-user"), "Demo user_id bound to DEMO_AUTH_TOKEN")
 	flag.StringVar(&cfg.DemoVehicleID, "demo-vehicle", envOr("DEMO_VEHICLE_ID", "sim-car"), "Default vehicle_id bound to DEMO_AUTH_TOKEN")
-	flag.StringVar(&cfg.CatalogMode, "catalog", envOr("CATALOG_MODE", "demo"), "Vehicle capability catalog mode: demo|basic|business")
+	flag.StringVar(&cfg.CatalogMode, "catalog", envOr("CATALOG_MODE", "basic"), "Vehicle capability catalog mode: basic|demo|business")
 	flag.StringVar(&cfg.CatalogFile, "catalog-file", strings.TrimSpace(os.Getenv("CATALOG_FILE")), "Optional declarative catalog JSON file overriding -catalog")
 	flag.StringVar(&cfg.DisabledTools, "disabled-tools", strings.TrimSpace(os.Getenv("VEHICLE_DISABLED_TOOLS")), "Comma-separated vehicle tool names disabled on the default vehicle")
 	flag.StringVar(&cfg.PromptFile, "prompt", envOr("PROMPT_FILE", "hermes/prompts/vehicle_system_prompt.md"), "Path to Hermes vehicle system prompt file")
@@ -207,7 +207,7 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 	seedDemoTelemetry(telemetry, cfg.DemoVehicleID, time.Now().UTC())
 	catalogMode := strings.ToLower(strings.TrimSpace(cfg.CatalogMode))
 	if catalogMode == "" {
-		catalogMode = "demo"
+		catalogMode = "basic"
 	}
 	cat, err := catalog.NewServiceForMode(catalogMode, telemetry)
 	if err != nil {
