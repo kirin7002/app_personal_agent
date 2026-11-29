@@ -831,6 +831,21 @@ func TestVC04LiveBailianModelSingleInference(t *testing.T) {
 		upstreamCalls.Load(), mcpCalls.Load(), elapsed.Round(time.Millisecond), reply.TaskID, reply.CommandID, reply.RunID,
 		cmd.Operation.Device, cmd.Operation.Tool, cmd.Params, sseEvents)
 
+	batchScope := scope
+	batchScope.SessionID += "-batch"
+	beforeModel, beforeMCP := upstreamCalls.Load(), mcpCalls.Load()
+	batchReply, err := turnSvc.HandleVehicleTurn(ctx, contract.VehicleTurn{
+		Scope: batchScope, VoiceTurnID: "VT-LIVE-BATCH", RequestID: "REQ-LIVE-BATCH",
+		FinalTranscript: contract.FinalTranscript{ProviderSessionID: "QL1", InputItemID: "IL-BATCH", Text: "关闭车窗，关闭空调。"},
+	})
+	if err != nil || batchReply.BatchSize != 2 || batchReply.Status != contract.PendingDispatch {
+		t.Fatalf("live batch must register two commands, got %+v, %v", batchReply, err)
+	}
+	if delta := upstreamCalls.Load() - beforeModel; delta != 1 || mcpCalls.Load()-beforeMCP != 1 {
+		t.Fatalf("live batch must use one model call and one MCP call, got model=%d, MCP=%d", delta, mcpCalls.Load()-beforeMCP)
+	}
+	t.Log("Live batch verified: one model call, one MCP call, two registered commands")
+
 	// Keep unused bytes import satisfied if refactored later.
 	_ = bytes.NewReader
 }

@@ -22,6 +22,7 @@ import (
 const (
 	OpKindCreateTask      = "create_vehicle_task"
 	OpKindDispatchCommand = "dispatch_vehicle_command"
+	OpKindDispatchBatch   = "dispatch_vehicle_batch"
 
 	defaultListLimit = 20
 	maxListLimit     = 100
@@ -66,6 +67,12 @@ type TaskWriteRequest struct {
 	// if TxLock is non-nil it runs inside the write transaction before any mutation.
 	TxLock  TxTurnLock
 	MemLock MemTurnLock
+}
+
+type BatchWriteRequest struct {
+	TaskWriteRequest
+	Commands    []contract.TaskMutation
+	Fingerprint string
 }
 
 // TaskRecord is the full persistent representation of a vehicle task.
@@ -114,6 +121,7 @@ type Store interface {
 	// an eligible unexpired pending_reply task to pending_dispatch, registering a
 	// unique command_id in the outbox within the same transaction.
 	DispatchCommand(ctx context.Context, req TaskWriteRequest) (contract.TaskResult, error)
+	DispatchBatch(ctx context.Context, req BatchWriteRequest) (contract.TaskResult, error)
 
 	// ListTasks serves the list_vehicle_tasks MCP tool within scope.
 	ListTasks(ctx context.Context, scope contract.Scope, input contract.ListTasksInput, now time.Time) (contract.ListTasksResult, error)
@@ -130,8 +138,10 @@ type Store interface {
 	// BeginCommandSend durably fences the current lease before transport sees the command.
 	BeginCommandSend(ctx context.Context, commandID, workerID string, attempt uint32, now time.Time) (bool, error)
 	MarkCommandExecuting(ctx context.Context, commandID, workerID string, dispatchedAt time.Time, downstreamID string) error
+	MarkCommandAccepted(ctx context.Context, commandID, workerID string, occurredAt time.Time, downstreamID string) error
 	ReleaseCommandForRetry(ctx context.Context, commandID, workerID string, retryAt time.Time, lastErr string) error
 	TransitionCommandOutcome(ctx context.Context, commandID string, next contract.Status, reason string, occurredAt time.Time) (bool, *contract.VehicleResultEvent, error)
+	RejectCommand(ctx context.Context, commandID, reason string, occurredAt time.Time) (bool, *contract.VehicleResultEvent, error)
 }
 
 func scopeKey(scope contract.Scope) string {

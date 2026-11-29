@@ -165,8 +165,8 @@ func TestToolsListAndAuthAndTrustedMetadataGuards(t *testing.T) {
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil || len(listResp.Result.Tools) != 6 {
-		t.Fatalf("expected 6 tools from tools/list, err=%v count=%d", err, len(listResp.Result.Tools))
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil || len(listResp.Result.Tools) != 7 {
+		t.Fatalf("expected 7 tools from tools/list, err=%v count=%d", err, len(listResp.Result.Tools))
 	}
 }
 

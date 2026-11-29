@@ -231,12 +231,19 @@ func (s *Service) register(ctx context.Context, turn contract.VehicleTurn) (Reco
 	for _, c := range capabilities {
 		candidateTools = append(candidateTools, c.Device+"."+c.Tool)
 	}
+	var overview contract.CapabilityOverview
+	if catalog, ok := s.Capabilities.(interface {
+		CapabilityOverview(string) contract.CapabilityOverview
+	}); ok {
+		overview = catalog.CapabilityOverview(turn.Scope.VehicleID)
+	}
 	recallEnd := time.Now().UTC()
 	recallDur := recallEnd.Sub(recallStart).Milliseconds()
 	instructions, err := json.Marshal(struct {
+		Overview     contract.CapabilityOverview `json:"vehicle_capability_overview"`
 		Capabilities []contract.Capability       `json:"candidate_tools"`
 		Pending      []contract.PendingCandidate `json:"pending_tasks"`
-	}{capabilities, pending})
+	}{overview, capabilities, pending})
 	if err != nil {
 		return Record{}, err
 	}
@@ -252,7 +259,7 @@ func (s *Service) register(ctx context.Context, turn contract.VehicleTurn) (Reco
 		},
 		Payload: runs.StartRequest{
 			SessionID: hermesSession, Input: turn.FinalTranscript.Text,
-			Instructions: s.Instructions + "\nTreat pending_tasks and candidate_tools as current data. Continue a task only when uniquely matched; ask for a clarification otherwise. Only the vehicle result event confirms completion.\n" + string(instructions),
+			Instructions: s.Instructions + "\nAnswer questions about capability availability directly from vehicle_capability_overview. candidate_tools and capability searches are query-specific matches for tool selection and parameter lookup. Continue a task only when uniquely matched; ask for a clarification otherwise. Only the vehicle result event confirms completion.\n" + string(instructions),
 		},
 		IdempotencyKey: rand.Text(),
 	}
@@ -459,6 +466,11 @@ func (s *Service) reply(ctx context.Context, record Record, run runs.Run, runErr
 	}
 	if err != nil {
 		return emitReply(reply, err)
+	}
+	reply.BatchSize = progress.BatchSize
+	if progress.BatchSize > 0 {
+		reply.Status = progress.Status
+		return emitReply(reply, nil)
 	}
 	reply.TaskID, reply.CommandID, reply.Status = progress.TaskID, progress.CommandID, progress.Status
 	switch progress.Status {

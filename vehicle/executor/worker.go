@@ -202,7 +202,7 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	switch resp.Kind {
 	case OutcomeAccepted:
 		// Acceptance receipt advances ONLY to executing; never emit completed yet.
-		if err := w.Store.MarkCommandExecuting(ctx, cmd.CommandID, w.WorkerID, now, resp.DownstreamID); err != nil {
+		if err := w.Store.MarkCommandAccepted(ctx, cmd.CommandID, w.WorkerID, now, resp.DownstreamID); err != nil {
 			return true, err
 		}
 		w.emitStage(StageEvent{
@@ -224,7 +224,7 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		return true, nil
 
 	case OutcomeCompleted:
-		if err := w.Store.MarkCommandExecuting(ctx, cmd.CommandID, w.WorkerID, now, resp.DownstreamID); err != nil {
+		if err := w.Store.MarkCommandAccepted(ctx, cmd.CommandID, w.WorkerID, now, resp.DownstreamID); err != nil {
 			return true, err
 		}
 		w.emitStage(StageEvent{
@@ -421,8 +421,8 @@ func (w *Worker) HandleReceipt(ctx context.Context, receipt VehicleReceipt) erro
 	case ReceiptAccepted:
 		// Acceptance only promotes pending_dispatch -> executing; out-of-order acceptance
 		// arriving after completed/failed is ignored cleanly.
-		if cmd.Status == contract.PendingDispatch {
-			if err := w.Store.MarkCommandExecuting(ctx, cmdID, "", occurred, receipt.DownstreamID); err != nil {
+		if cmd.Status == contract.PendingDispatch || cmd.Status == contract.Executing {
+			if err := w.Store.MarkCommandAccepted(ctx, cmdID, "", occurred, receipt.DownstreamID); err != nil {
 				return err
 			}
 			doneAt := time.Now().UTC()
@@ -484,7 +484,17 @@ func (w *Worker) HandleReceipt(ctx context.Context, receipt VehicleReceipt) erro
 }
 
 func (w *Worker) finalizeOutcome(ctx context.Context, commandID string, next contract.Status, reason, method string, occurredAt time.Time) error {
-	applied, ev, err := w.Store.TransitionCommandOutcome(ctx, commandID, next, reason, occurredAt)
+	var (
+		applied bool
+		ev      *contract.VehicleResultEvent
+		err     error
+	)
+	switch method {
+	case "rejected", "precondition", "retry_exhausted":
+		applied, ev, err = w.Store.RejectCommand(ctx, commandID, reason, occurredAt)
+	default:
+		applied, ev, err = w.Store.TransitionCommandOutcome(ctx, commandID, next, reason, occurredAt)
+	}
 	if err != nil {
 		return err
 	}

@@ -547,7 +547,7 @@ func playbackSource(id string) string {
 	}
 }
 
-func (c *connection) startPlaybackWithMeta(id, turnID, requestID, taskID, commandID string) {
+func (c *connection) startPlaybackWithMeta(id, turnID, requestID, taskID, commandID string, members ...string) {
 	if turnID == "" && requestID == "" && c.current != nil {
 		turnID = c.current.capture.turnID
 		requestID = c.current.capture.requestID
@@ -563,7 +563,7 @@ func (c *connection) startPlaybackWithMeta(id, turnID, requestID, taskID, comman
 		started:    time.Now().UTC(),
 	}
 	c.playing = p
-	c.state.issued(p.id, p.generation)
+	c.state.issued(p.id, p.generation, members)
 	c.gateway.emitEvent(GatewayEvent{
 		Scope:          c.scope,
 		TurnID:         p.turnID,
@@ -639,11 +639,16 @@ func (c *connection) settlePlayback(id string, generation uint64) {
 	if c.receipts != nil && strings.HasPrefix(id, "result-") {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 2*time.Second)
 		defer cancel()
-		if err := c.receipts.SettleResultPlayback(ctx, c.scope, id, time.Now().UTC()); err != nil {
-			if c.gateway.Logger != nil {
-				c.gateway.Logger.Warn("vehicle result playback receipt unavailable", "playback_id", id, "error", err)
+		now := time.Now().UTC()
+		ids := append([]string(nil), c.state.deliveryMembers(id)...)
+		ids = append(ids, id)
+		for _, receiptID := range ids {
+			if err := c.receipts.SettleResultPlayback(ctx, c.scope, receiptID, now); err != nil {
+				if c.gateway.Logger != nil {
+					c.gateway.Logger.Warn("vehicle result playback receipt unavailable", "playback_id", id, "error", err)
+				}
+				return
 			}
-			return
 		}
 	}
 	c.state.settle(id, generation)
@@ -700,31 +705,39 @@ func (c *connection) refreshResults(play bool) []contract.VehicleResultEvent {
 	if !play {
 		return filtered
 	}
+	var dispatchEvents []contract.VehicleResultEvent
+	if reader, ok := c.gateway.Results.(contract.DispatchEventReader); ok {
+		dispatched, readErr := reader.ListVehicleDispatchEvents(ctx, c.scope, since)
+		if readErr == nil {
+			for _, event := range dispatched {
+				if event.Scope != c.scope || event.EventID == "" || event.CommandID == "" || !event.Status.IsDispatchEvent() {
+					continue
+				}
+				dispatchEvents = append(dispatchEvents, event)
+				if !c.signalled[event.EventID] {
+					c.signalled[event.EventID] = true
+					c.write(contract.CarFrame{Type: contract.VehicleDispatch, Result: &event})
+				}
+			}
+		}
+	}
 	newest := make(map[string]string)
 	for _, result := range filtered {
 		newest[result.CommandID] = result.EventID
-	}
-	for _, result := range filtered {
 		if !c.signalled[result.EventID] {
 			c.signalled[result.EventID] = true
 			c.write(contract.CarFrame{Type: contract.VehicleResult, Result: &result})
 		}
+	}
+	c.playBatchFeedback(ctx, since, dispatchEvents, filtered)
+	for _, result := range filtered {
 		id := "result-" + digest(c.scope.UserID, c.scope.SessionID, c.scope.VehicleID, result.EventID)
-		if newest[result.CommandID] != result.EventID || c.attempted[id] || c.state.wasSettled(id) || c.current != nil || c.recording != nil {
+		if result.BatchSize > 1 || newest[result.CommandID] != result.EventID {
 			continue
 		}
-		if c.receipts != nil {
-			settled, err := c.receipts.ResultPlaybackSettled(ctx, c.scope, id, since)
-			if err != nil || settled {
-				// Keep delivering the result event, but wait for the durable
-				// receipt lookup before deciding whether to play audio.
-				continue
-			}
+		if c.startResultFeedback(ctx, since, id, result.RequestID, result.TaskID, result.CommandID, vehicleResultText(result)) {
+			break
 		}
-		c.attempted[id] = true
-		c.startPlaybackWithMeta(id, "", result.RequestID, result.TaskID, result.CommandID)
-		j := c.newJob("result", capture{requestID: result.RequestID})
-		go c.synthesize(j, vehicleResultText(result))
 	}
 	return filtered
 }

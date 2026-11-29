@@ -138,6 +138,9 @@ func (m *MemoryStore) ReadTurnProgress(_ context.Context, scope contract.Scope, 
 	if !ok {
 		return contract.TaskProgress{}, contract.ErrTurnHasNoWrite
 	}
+	if count := len(wr.Result.Commands); count > 0 {
+		return contract.TaskProgress{Status: contract.PendingDispatch, BatchSize: count}, nil
+	}
 	task, exists := m.tasks[wr.TaskID]
 	if !exists {
 		return contract.TaskProgress{
@@ -455,15 +458,28 @@ func (m *MemoryStore) DispatchCommand(ctx context.Context, req TaskWriteRequest)
 		return contract.TaskResult{}, fmt.Errorf("simulated outbox write failure")
 	}
 
+	res := m.addCommandLocked(turn, req.Mutation.Operation, val.Normalized, now)
+	m.turnWrites[wk] = turnWriteRecord{
+		OperationKind: OpKindDispatchCommand,
+		Fingerprint:   fp,
+		TaskID:        res.TaskID,
+		CommandID:     res.CommandID,
+		Result:        res,
+		CreatedAt:     now,
+	}
+	return res, nil
+}
+
+func (m *MemoryStore) addCommandLocked(turn contract.TurnContext, op contract.Operation, params map[string]any, now time.Time) contract.TaskResult {
 	taskID := m.nextTaskIDLocked()
 	cmdID := m.nextCommandIDLocked()
 	task := &TaskRecord{
 		TaskID:        taskID,
 		Scope:         turn.Scope,
-		Operation:     req.Mutation.Operation,
+		Operation:     op,
 		Status:        contract.PendingDispatch,
 		Version:       1,
-		KnownParams:   val.Normalized,
+		KnownParams:   params,
 		CommandID:     cmdID,
 		LastRequestID: turn.RequestID,
 		CreatedAt:     now,
@@ -472,11 +488,11 @@ func (m *MemoryStore) DispatchCommand(ctx context.Context, req TaskWriteRequest)
 	cmd := &OutboxCommand{
 		VehicleCommand: contract.VehicleCommand{
 			Scope:     turn.Scope,
-			Operation: req.Mutation.Operation,
+			Operation: op,
 			CommandID: cmdID,
 			TaskID:    taskID,
 			RequestID: turn.RequestID,
-			Params:    cloneMap(val.Normalized),
+			Params:    cloneMap(params),
 		},
 		Status:    contract.PendingDispatch,
 		CreatedAt: now,
@@ -491,15 +507,7 @@ func (m *MemoryStore) DispatchCommand(ctx context.Context, req TaskWriteRequest)
 	m.tasks[taskID] = task
 	m.commands[cmdID] = cmd
 	m.cmdByTask[taskID] = cmdID
-	m.turnWrites[wk] = turnWriteRecord{
-		OperationKind: OpKindDispatchCommand,
-		Fingerprint:   fp,
-		TaskID:        taskID,
-		CommandID:     cmdID,
-		Result:        res,
-		CreatedAt:     now,
-	}
-	return res, nil
+	return res
 }
 
 func (m *MemoryStore) ListTasks(_ context.Context, scope contract.Scope, input contract.ListTasksInput, now time.Time) (contract.ListTasksResult, error) {
@@ -680,6 +688,14 @@ func (m *MemoryStore) BeginCommandSend(_ context.Context, commandID, workerID st
 }
 
 func (m *MemoryStore) MarkCommandExecuting(_ context.Context, commandID, workerID string, dispatchedAt time.Time, downstreamID string) error {
+	return m.markCommandExecuting(commandID, workerID, dispatchedAt, downstreamID, false)
+}
+
+func (m *MemoryStore) MarkCommandAccepted(_ context.Context, commandID, workerID string, occurredAt time.Time, downstreamID string) error {
+	return m.markCommandExecuting(commandID, workerID, occurredAt, downstreamID, true)
+}
+
+func (m *MemoryStore) markCommandExecuting(commandID, workerID string, dispatchedAt time.Time, downstreamID string, accepted bool) error {
 	dispatchedAt = m.now(dispatchedAt)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -695,6 +711,9 @@ func (m *MemoryStore) MarkCommandExecuting(_ context.Context, commandID, workerI
 		return &contract.BusinessError{Code: contract.TaskConflict, Message: "command lease owned by another worker"}
 	}
 	m.markExecuting(c, dispatchedAt, downstreamID)
+	if accepted {
+		m.addBatchDispatchEventLocked(c, contract.DispatchAccepted, dispatchedAt)
+	}
 	return nil
 }
 
@@ -743,12 +762,21 @@ func (m *MemoryStore) ReleaseCommandForRetry(_ context.Context, commandID, worke
 	return nil
 }
 
-func (m *MemoryStore) TransitionCommandOutcome(
+func (m *MemoryStore) TransitionCommandOutcome(ctx context.Context, commandID string, next contract.Status, reason string, occurredAt time.Time) (bool, *contract.VehicleResultEvent, error) {
+	return m.transitionCommandOutcome(ctx, commandID, next, reason, occurredAt, false)
+}
+
+func (m *MemoryStore) RejectCommand(ctx context.Context, commandID, reason string, occurredAt time.Time) (bool, *contract.VehicleResultEvent, error) {
+	return m.transitionCommandOutcome(ctx, commandID, contract.Failed, reason, occurredAt, true)
+}
+
+func (m *MemoryStore) transitionCommandOutcome(
 	_ context.Context,
 	commandID string,
 	next contract.Status,
 	reason string,
 	occurredAt time.Time,
+	rejected bool,
 ) (bool, *contract.VehicleResultEvent, error) {
 	occurredAt = m.now(occurredAt)
 	m.mu.Lock()
@@ -790,10 +818,21 @@ func (m *MemoryStore) TransitionCommandOutcome(
 	if _, dup := m.events[evID]; !dup {
 		m.events[evID] = ev
 	}
+	if rejected {
+		m.addBatchDispatchEventLocked(c, contract.DispatchRejected, occurredAt)
+	}
 	return true, &ev, nil
 }
 
-func (m *MemoryStore) ListVehicleResults(_ context.Context, scope contract.Scope, since time.Time) ([]contract.VehicleResultEvent, error) {
+func (m *MemoryStore) ListVehicleResults(ctx context.Context, scope contract.Scope, since time.Time) ([]contract.VehicleResultEvent, error) {
+	return m.listVehicleEvents(ctx, scope, since, false)
+}
+
+func (m *MemoryStore) ListVehicleDispatchEvents(ctx context.Context, scope contract.Scope, since time.Time) ([]contract.VehicleResultEvent, error) {
+	return m.listVehicleEvents(ctx, scope, since, true)
+}
+
+func (m *MemoryStore) listVehicleEvents(_ context.Context, scope contract.Scope, since time.Time, dispatch bool) ([]contract.VehicleResultEvent, error) {
 	if !scope.Valid() {
 		return nil, &contract.BusinessError{Code: contract.TurnContextInvalid, Message: "invalid scope"}
 	}
@@ -807,11 +846,16 @@ func (m *MemoryStore) ListVehicleResults(_ context.Context, scope contract.Scope
 	m.mu.Lock()
 	var out []contract.VehicleResultEvent
 	for _, ev := range m.events {
-		if ev.Scope != scope {
+		if ev.Scope != scope || ev.Status.IsDispatchEvent() != dispatch {
 			continue
 		}
 		if ev.OccurredAt.Before(cutoff) {
 			continue
+		}
+		write := m.turnWrites[turnWriteKey{scopeKey: scopeKey(scope), requestID: ev.RequestID}]
+		ev.BatchSize = len(write.Result.Commands)
+		if cmd := m.commands[ev.CommandID]; ev.BatchSize > 0 && cmd != nil {
+			ev.Params = cloneMap(cmd.Params)
 		}
 		out = append(out, ev)
 	}

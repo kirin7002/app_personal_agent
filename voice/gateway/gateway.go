@@ -104,6 +104,7 @@ type delivery struct {
 	generation uint64
 	at         time.Time
 	settled    bool
+	members    []string
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -222,7 +223,7 @@ func (s *sessionState) wasSettled(id string) bool {
 	return s.deliveries[id].settled
 }
 
-func (s *sessionState) issued(id string, generation uint64) {
+func (s *sessionState) issued(id string, generation uint64, members []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -231,7 +232,13 @@ func (s *sessionState) issued(id string, generation uint64) {
 			delete(s.deliveries, key)
 		}
 	}
-	s.deliveries[id] = delivery{generation: generation, at: now}
+	s.deliveries[id] = delivery{generation: generation, at: now, members: members}
+}
+
+func (s *sessionState) deliveryMembers(id string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deliveries[id].members
 }
 
 func (s *sessionState) canSettle(id string, generation uint64) bool {
@@ -247,6 +254,9 @@ func (s *sessionState) settle(id string, generation uint64) {
 	if current, ok := s.deliveries[id]; ok && current.generation == generation {
 		current.settled = true
 		s.deliveries[id] = current
+		for _, member := range current.members {
+			s.deliveries[member] = delivery{at: current.at, settled: true}
+		}
 	}
 }
 

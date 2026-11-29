@@ -35,17 +35,23 @@ type Authenticator interface {
 type Status string
 
 const (
-	PendingReply    Status = "pending_reply"
-	PendingDispatch Status = "pending_dispatch"
-	Executing       Status = "executing"
-	Completed       Status = "completed"
-	Expired         Status = "expired"
-	Failed          Status = "failed"
-	ResultUnknown   Status = "result_unknown"
+	PendingReply     Status = "pending_reply"
+	PendingDispatch  Status = "pending_dispatch"
+	Executing        Status = "executing"
+	Completed        Status = "completed"
+	Expired          Status = "expired"
+	Failed           Status = "failed"
+	ResultUnknown    Status = "result_unknown"
+	DispatchAccepted Status = "dispatch_accepted"
+	DispatchRejected Status = "dispatch_rejected"
 )
 
 func (s Status) IsVehicleResult() bool {
 	return s == Completed || s == Failed || s == ResultUnknown
+}
+
+func (s Status) IsDispatchEvent() bool {
+	return s == DispatchAccepted || s == DispatchRejected
 }
 
 type ErrorCode string
@@ -78,6 +84,14 @@ type Capability struct {
 	Operation
 	MCPTool      string          `json:"mcp_tool"`
 	ParamsSchema json.RawMessage `json:"params_schema"`
+}
+
+// CapabilityOverview is the enabled tool inventory grouped by device.
+type CapabilityOverview map[string][]CapabilitySummary
+
+type CapabilitySummary struct {
+	Tool  string `json:"tool"`
+	Title string `json:"title"`
 }
 
 type PendingCandidate struct {
@@ -142,6 +156,7 @@ type SpeechReply struct {
 	CommandID   string `json:"command_id,omitempty"`
 	Status      Status `json:"status,omitempty"`
 	Text        string `json:"text"`
+	BatchSize   int    `json:"batch_size,omitempty"`
 }
 
 type TurnHandler interface {
@@ -155,6 +170,7 @@ type TaskProgress struct {
 	CommandID string `json:"command_id,omitempty"`
 	Status    Status `json:"status"`
 	Question  string `json:"question,omitempty"`
+	BatchSize int    `json:"batch_size,omitempty"`
 }
 
 // ErrTurnHasNoWrite indicates that a turn currently has no persisted task write.
@@ -176,18 +192,24 @@ type VehicleCommand struct {
 type VehicleResultEvent struct {
 	Scope Scope `json:"scope"`
 	Operation
-	EventID    string    `json:"event_id"`
-	RequestID  string    `json:"request_id"`
-	TaskID     string    `json:"task_id"`
-	CommandID  string    `json:"command_id"`
-	Status     Status    `json:"status"`
-	OccurredAt time.Time `json:"occurred_at"`
+	EventID    string         `json:"event_id"`
+	RequestID  string         `json:"request_id"`
+	TaskID     string         `json:"task_id"`
+	CommandID  string         `json:"command_id"`
+	Status     Status         `json:"status"`
+	OccurredAt time.Time      `json:"occurred_at"`
+	BatchSize  int            `json:"batch_size,omitempty"`
+	Params     map[string]any `json:"-"`
 }
 
 // ResultReader lists retained results in an authenticated scope. Results may be
 // delivered again on every read; consumers deduplicate by EventID.
 type ResultReader interface {
 	ListVehicleResults(ctx context.Context, scope Scope, since time.Time) ([]VehicleResultEvent, error)
+}
+
+type DispatchEventReader interface {
+	ListVehicleDispatchEvents(ctx context.Context, scope Scope, since time.Time) ([]VehicleResultEvent, error)
 }
 
 // TurnRegistry is the trusted turn lookup used by MCP after authenticating the caller.

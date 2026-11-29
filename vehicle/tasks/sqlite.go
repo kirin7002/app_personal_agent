@@ -180,19 +180,24 @@ func (s *SQLiteStore) ReadTurnProgress(ctx context.Context, scope contract.Scope
 	var (
 		taskID, status, question string
 		commandID                sql.NullString
+		batchJSON                []byte
 	)
 	err := s.DB.QueryRowContext(ctx, `
-		SELECT t.task_id, COALESCE(t.command_id, ''), t.status, t.question
+		SELECT t.task_id, COALESCE(t.command_id, ''), t.status, t.question,
+		       CASE WHEN w.operation_kind = ? THEN w.result_json ELSE NULL END
 		FROM vehicle_turn_writes w
 		JOIN vehicle_tasks t ON t.task_id = w.task_id
 		WHERE w.scope_key = ? AND w.request_id = ?`,
-		scopeKey(scope), requestID,
-	).Scan(&taskID, &commandID, &status, &question)
+		OpKindDispatchBatch, scopeKey(scope), requestID,
+	).Scan(&taskID, &commandID, &status, &question, &batchJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return contract.TaskProgress{}, contract.ErrTurnHasNoWrite
 	}
 	if err != nil {
 		return contract.TaskProgress{}, err
+	}
+	if count, err := batchSize(batchJSON); err != nil || count > 0 {
+		return contract.TaskProgress{Status: contract.PendingDispatch, BatchSize: count}, err
 	}
 	return contract.TaskProgress{
 		TaskID:    taskID,
@@ -873,6 +878,14 @@ func (s *SQLiteStore) BeginCommandSend(ctx context.Context, commandID, workerID 
 }
 
 func (s *SQLiteStore) MarkCommandExecuting(ctx context.Context, commandID, workerID string, dispatchedAt time.Time, downstreamID string) error {
+	return s.markCommandExecuting(ctx, commandID, workerID, dispatchedAt, downstreamID, false)
+}
+
+func (s *SQLiteStore) MarkCommandAccepted(ctx context.Context, commandID, workerID string, occurredAt time.Time, downstreamID string) error {
+	return s.markCommandExecuting(ctx, commandID, workerID, occurredAt, downstreamID, true)
+}
+
+func (s *SQLiteStore) markCommandExecuting(ctx context.Context, commandID, workerID string, dispatchedAt time.Time, downstreamID string, accepted bool) error {
 	dispatchedStr := formatSQLiteTime(s.now(dispatchedAt))
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -922,6 +935,11 @@ func (s *SQLiteStore) MarkCommandExecuting(ctx context.Context, commandID, worke
 	if err != nil {
 		return err
 	}
+	if accepted {
+		if err := insertBatchDispatchEvent(ctx, tx, "INSERT OR IGNORE", commandID, contract.DispatchAccepted, dispatchedStr); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -936,12 +954,21 @@ func (s *SQLiteStore) ReleaseCommandForRetry(ctx context.Context, commandID, wor
 	return err
 }
 
-func (s *SQLiteStore) TransitionCommandOutcome(
+func (s *SQLiteStore) TransitionCommandOutcome(ctx context.Context, commandID string, next contract.Status, reason string, occurredAt time.Time) (bool, *contract.VehicleResultEvent, error) {
+	return s.transitionCommandOutcome(ctx, commandID, next, reason, occurredAt, false)
+}
+
+func (s *SQLiteStore) RejectCommand(ctx context.Context, commandID, reason string, occurredAt time.Time) (bool, *contract.VehicleResultEvent, error) {
+	return s.transitionCommandOutcome(ctx, commandID, contract.Failed, reason, occurredAt, true)
+}
+
+func (s *SQLiteStore) transitionCommandOutcome(
 	ctx context.Context,
 	commandID string,
 	next contract.Status,
 	reason string,
 	occurredAt time.Time,
+	rejected bool,
 ) (bool, *contract.VehicleResultEvent, error) {
 	occurredAt = s.now(occurredAt)
 	occurredStr := formatSQLiteTime(occurredAt)
@@ -1008,6 +1035,11 @@ func (s *SQLiteStore) TransitionCommandOutcome(
 	if err != nil {
 		return false, nil, err
 	}
+	if rejected {
+		if err := insertBatchDispatchEvent(ctx, tx, "INSERT OR IGNORE", commandID, contract.DispatchRejected, occurredStr); err != nil {
+			return false, nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, nil, err
 	}
@@ -1015,6 +1047,14 @@ func (s *SQLiteStore) TransitionCommandOutcome(
 }
 
 func (s *SQLiteStore) ListVehicleResults(ctx context.Context, scope contract.Scope, since time.Time) ([]contract.VehicleResultEvent, error) {
+	return s.listVehicleEvents(ctx, scope, since, false)
+}
+
+func (s *SQLiteStore) ListVehicleDispatchEvents(ctx context.Context, scope contract.Scope, since time.Time) ([]contract.VehicleResultEvent, error) {
+	return s.listVehicleEvents(ctx, scope, since, true)
+}
+
+func (s *SQLiteStore) listVehicleEvents(ctx context.Context, scope contract.Scope, since time.Time, dispatch bool) ([]contract.VehicleResultEvent, error) {
 	if !scope.Valid() {
 		return nil, &contract.BusinessError{Code: contract.TurnContextInvalid, Message: "invalid scope"}
 	}
@@ -1024,11 +1064,13 @@ func (s *SQLiteStore) ListVehicleResults(ctx context.Context, scope contract.Sco
 		cutoff = floor
 	}
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT event_id, user_id, session_id, vehicle_id, device, tool, request_id, task_id, command_id, status, occurred_at
-		FROM vehicle_result_events
-		WHERE scope_key = ? AND occurred_at >= ?
-		ORDER BY occurred_at ASC, event_id ASC`,
-		scopeKey(scope), formatSQLiteTime(cutoff),
+		SELECT e.event_id, e.user_id, e.session_id, e.vehicle_id, e.device, e.tool, e.request_id, e.task_id, e.command_id, e.status, e.occurred_at, w.result_json, c.params_json
+		FROM vehicle_result_events e
+		LEFT JOIN vehicle_turn_writes w ON w.scope_key = e.scope_key AND w.request_id = e.request_id AND w.operation_kind = ?
+		LEFT JOIN vehicle_command_outbox c ON c.command_id = e.command_id AND w.request_id IS NOT NULL
+		WHERE e.scope_key = ? AND e.occurred_at >= ? AND (e.status IN (?, ?)) = ?
+		ORDER BY e.occurred_at ASC, e.event_id ASC`,
+		OpKindDispatchBatch, scopeKey(scope), formatSQLiteTime(cutoff), contract.DispatchAccepted, contract.DispatchRejected, dispatch,
 	)
 	if err != nil {
 		return nil, err
@@ -1038,18 +1080,22 @@ func (s *SQLiteStore) ListVehicleResults(ctx context.Context, scope contract.Sco
 	var out []contract.VehicleResultEvent
 	for rows.Next() {
 		var (
-			ev                  contract.VehicleResultEvent
-			status, occurredStr string
+			ev                    contract.VehicleResultEvent
+			status, occurredStr   string
+			batchJSON, paramsJSON []byte
 		)
 		if err := rows.Scan(
 			&ev.EventID, &ev.Scope.UserID, &ev.Scope.SessionID, &ev.Scope.VehicleID,
 			&ev.Operation.Device, &ev.Operation.Tool, &ev.RequestID, &ev.TaskID, &ev.CommandID,
-			&status, &occurredStr,
+			&status, &occurredStr, &batchJSON, &paramsJSON,
 		); err != nil {
 			return nil, err
 		}
 		ev.Status = contract.Status(status)
 		ev.OccurredAt, _ = parseSQLiteTime(occurredStr)
+		if err := setBatchEventDetails(&ev, batchJSON, paramsJSON); err != nil {
+			return nil, err
+		}
 		out = append(out, ev)
 	}
 	return out, rows.Err()

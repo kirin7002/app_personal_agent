@@ -33,6 +33,7 @@ const (
 	PlaybackStop        = "playback.stop"
 	PlaybackAck         = "playback.ack"
 	VehicleResult       = "vehicle.result"
+	VehicleDispatch     = "vehicle.dispatch"
 )
 
 // CarFrame is a WebSocket JSON message; Audio is encoded as base64.

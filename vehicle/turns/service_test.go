@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kirin7002/app_personal_agent/contract"
+	"github.com/kirin7002/app_personal_agent/vehicle/catalog"
 	"github.com/kirin7002/app_personal_agent/vehicle/runs"
 )
 
@@ -53,6 +54,49 @@ func (f fakeRuns) Start(ctx context.Context, in runs.StartRequest, meta contract
 
 func (f fakeRuns) Wait(ctx context.Context, id string) (runs.Run, error) { return f.wait(ctx, id) }
 func (fakeRuns) Stop(context.Context, string) error                      { return nil }
+
+func TestRunInstructionsKeepVehicleOverviewSeparateFromRecall(t *testing.T) {
+	cat, err := catalog.NewBasicControlService(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const vehicleID = "catalog-car"
+	cat.SetVehicleProfile(catalog.VehicleProfile{
+		VehicleID:     vehicleID,
+		DisabledTools: map[string]bool{"horn_honk_ctrl": true},
+	})
+	for _, input := range []string{"支持什么能力", "你的车辆控制功能只能控制车窗吗？", "把车窗全关上"} {
+		t.Run(input, func(t *testing.T) {
+			s := &Service{Store: NewMemoryStore(), Pending: fakeData{}, Capabilities: cat}
+			record, err := s.register(context.Background(), contract.VehicleTurn{
+				Scope:       contract.Scope{UserID: "U", SessionID: "S", VehicleID: vehicleID},
+				VoiceTurnID: "voice-1", RequestID: "req-1",
+				FinalTranscript: contract.FinalTranscript{ProviderSessionID: "Q", InputItemID: "I", Text: input},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var data struct {
+				Overview   contract.CapabilityOverview `json:"vehicle_capability_overview"`
+				Candidates []contract.Capability       `json:"candidate_tools"`
+			}
+			instructions := record.Payload.Instructions
+			if err := json.Unmarshal([]byte(instructions[strings.LastIndexByte(instructions, '\n')+1:]), &data); err != nil {
+				t.Fatal(err)
+			}
+			if len(data.Overview["hvac"]) != 1 || data.Overview["hvac"][0].Tool != "ac_ctrl" ||
+				len(data.Overview["window"]) == 0 || len(data.Overview["seat"]) == 0 {
+				t.Fatalf("overview omitted enabled devices: %+v", data.Overview)
+			}
+			if _, ok := data.Overview["horn"]; ok {
+				t.Fatalf("overview included a disabled device: %+v", data.Overview)
+			}
+			if input == "把车窗全关上" && (len(data.Candidates) != 1 || data.Candidates[0].Tool != "car_window_ctrl") {
+				t.Fatalf("expected only the matched window tool as a candidate, got %+v", data.Candidates)
+			}
+		})
+	}
+}
 
 func TestConcurrentReplayAndCancellation(t *testing.T) {
 	ctx := context.Background()

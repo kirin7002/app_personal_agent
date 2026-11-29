@@ -79,6 +79,7 @@ mcp_servers:
       - create_vehicle_task
       - list_vehicle_tasks
       - dispatch_vehicle_command
+      - dispatch_vehicle_batch
       - get_vehicle_status
       - search_vehicle_manual
       - search_vehicle_capabilities

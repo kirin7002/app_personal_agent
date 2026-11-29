@@ -26,6 +26,55 @@ func openTestSQLite(t *testing.T) (string, *turns.SQLiteStore, *SQLiteStore) {
 	return dbPath, turns.NewSQLiteStore(db), NewSQLiteStore(db, NewCatalogValidator(cat))
 }
 
+func TestSQLiteBatchRollsBackAndKeepsDispatchEvidenceSeparate(t *testing.T) {
+	_, _, store := openTestSQLite(t)
+	ctx := context.Background()
+	scope := contract.Scope{UserID: "U", SessionID: "S", VehicleID: "V"}
+	req := BatchWriteRequest{
+		TaskWriteRequest: TaskWriteRequest{Turn: contract.TurnContext{
+			VehicleTurn: contract.VehicleTurn{Scope: scope, RequestID: "batch-request"},
+		}},
+		Commands: []contract.TaskMutation{
+			{Operation: contract.Operation{Device: "window", Tool: "close"}, Params: map[string]any{"position": "rear_left"}},
+			{Operation: contract.Operation{Device: "hvac", Tool: "set_power"}, Params: map[string]any{"power": "invalid"}},
+		},
+	}
+	if _, err := store.DispatchBatch(ctx, req); err == nil {
+		t.Fatal("expected second command validation to fail")
+	}
+	var count int
+	if err := store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM vehicle_command_outbox").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("partial batch persisted: count=%d err=%v", count, err)
+	}
+	req.Commands[1].Params["power"] = "off"
+	batch, err := store.DispatchBatch(ctx, req)
+	if err != nil || len(batch.Commands) != 2 {
+		t.Fatalf("valid batch: %+v, %v", batch, err)
+	}
+	now := time.Now().UTC()
+	first, second := batch.Commands[0].CommandID, batch.Commands[1].CommandID
+	if err := store.MarkCommandExecuting(ctx, first, "", now, ""); err != nil {
+		t.Fatal(err)
+	}
+	if events, err := store.ListVehicleDispatchEvents(ctx, scope, now.Add(-time.Minute)); err != nil || len(events) != 0 {
+		t.Fatalf("executing alone is not acceptance: %+v, %v", events, err)
+	}
+	for range 2 {
+		if err := store.MarkCommandAccepted(ctx, first, "", now, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := store.RejectCommand(ctx, second, "downstream rejected", now); err != nil {
+		t.Fatal(err)
+	}
+	if events, err := store.ListVehicleDispatchEvents(ctx, scope, now.Add(-time.Minute)); err != nil || len(events) != 2 {
+		t.Fatalf("expected one acceptance and one rejection: %+v, %v", events, err)
+	}
+	if events, err := store.ListVehicleResults(ctx, scope, now.Add(-time.Minute)); err != nil || len(events) != 1 || events[0].CommandID != second {
+		t.Fatalf("terminal stream must only include the failed operation: %+v, %v", events, err)
+	}
+}
+
 func TestSQLiteTurnCancelFence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

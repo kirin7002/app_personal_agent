@@ -50,7 +50,7 @@ META_HERMES_SESSION_KEY = "vehicle.hermes_session_id"
 META_SHORT_CIRCUIT_KEY = "vehicle.short_circuit"
 
 TRUSTED_VEHICLE_SERVERS = frozenset({"vehicle"})
-SHORT_CIRCUIT_TOOLS = frozenset({"dispatch_vehicle_command"})
+SHORT_CIRCUIT_TOOLS = frozenset({"dispatch_vehicle_command", "dispatch_vehicle_batch"})
 SHORT_CIRCUIT_FINAL_RESPONSE = "正在处理车辆指令。"
 SHORT_CIRCUIT_EXIT_REASON = "text_response(vehicle_short_circuit)"
 
@@ -176,7 +176,7 @@ def extract_short_circuit_payload(
 
     Only returns a ShortCircuitPayload when ALL conditions hold:
       1. Active trusted TurnMetadata is valid.
-      2. Call went to a trusted vehicle MCP server and dispatch_vehicle_command.
+      2. Call went to a trusted vehicle MCP server and a supported dispatch tool.
       3. CallToolResult.is_error is strictly False.
       4. CallToolResult._meta['vehicle.short_circuit'] is strictly True.
       5. structuredContent has status == 'pending_dispatch' and non-empty task_id & command_id.
@@ -206,6 +206,20 @@ def extract_short_circuit_payload(
     command_id = str(structured.get("command_id") or "").strip()
     if status != "pending_dispatch" or not task_id or not command_id:
         return None
+    if tool == "dispatch_vehicle_batch":
+        commands = structured.get("commands")
+        if not isinstance(commands, list) or len(commands) < 2:
+            return None
+        ids = set()
+        for item in commands:
+            if not isinstance(item, dict) or item.get("status") != "pending_dispatch":
+                return None
+            child_id = item.get("command_id")
+            if not isinstance(child_id, str) or not child_id or child_id in ids or not item.get("task_id"):
+                return None
+            ids.add(child_id)
+        if command_id not in ids:
+            return None
 
     return ShortCircuitPayload(
         turn_handle=meta.turn_handle,

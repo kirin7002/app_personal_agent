@@ -898,6 +898,26 @@ type CapabilityInfo struct {
 	ParamsSchema   json.RawMessage `json:"params_schema"`
 }
 
+// CapabilityOverview groups enabled tools by device without copying schemas.
+func (s *Service) CapabilityOverview(vehicleID string) contract.CapabilityOverview {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	profile, ok := s.profiles[vehicleID]
+	if !ok {
+		profile = DefaultProfile(vehicleID)
+	}
+	overview := make(contract.CapabilityOverview)
+	for _, sp := range s.enabledSpecsLocked(profile) {
+		title := sp.Title
+		if title == "" {
+			title = sp.Operation.Tool
+		}
+		device := sp.Operation.Device
+		overview[device] = append(overview[device], contract.CapabilitySummary{Tool: sp.Operation.Tool, Title: title})
+	}
+	return overview
+}
+
 // ListCapabilities returns all enabled capabilities and schemas for vehicleID.
 func (s *Service) ListCapabilities(vehicleID string) []CapabilityInfo {
 	s.mu.RLock()

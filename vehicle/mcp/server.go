@@ -1,5 +1,5 @@
-// Package mcp implements the Go Streamable HTTP MCP server exposing the six
-// vehicle tools with service auth, trusted turn-metadata verification,
+// Package mcp implements the Go Streamable HTTP MCP server exposing vehicle
+// tools with service auth, trusted turn-metadata verification,
 // cancellation-serialized write transactions, and Go-side write intent guards (H04).
 package mcp
 
@@ -234,7 +234,7 @@ func (s *Server) handleToolCall(ctx context.Context, hdr http.Header, rawParams 
 		auditBase = ToolAuditEvent{
 			CallID:    "mcp:" + params.Name + ":" + strconv.FormatUint(seq, 10),
 			ToolName:  params.Name,
-			IsWrite:   params.Name == contract.CreateVehicleTask || params.Name == contract.DispatchVehicleCommand,
+			IsWrite:   params.Name == contract.CreateVehicleTask || params.Name == contract.DispatchVehicleCommand || params.Name == contract.DispatchVehicleBatch,
 			StartedAt: startedAt,
 			Arguments: sanitizeAuditMap(params.Arguments),
 		}
@@ -319,6 +319,8 @@ func (s *Server) handleToolCall(ctx context.Context, hdr http.Header, rawParams 
 		return finishAudit(s.callWriteTool(ctx, meta, params.Arguments, false, now))
 	case contract.DispatchVehicleCommand:
 		return finishAudit(s.callWriteTool(ctx, meta, params.Arguments, true, now))
+	case contract.DispatchVehicleBatch:
+		return finishAudit(s.callBatchTool(ctx, meta, params.Arguments, now))
 	case contract.ListVehicleTasks:
 		return finishAudit(s.callListTasks(ctx, meta, params.Arguments, now))
 	case contract.GetVehicleStatus:
@@ -474,36 +476,16 @@ func (s *Server) callWriteTool(
 	_, progErr := s.cfg.Tasks.ReadTurnProgress(ctx, turn.Scope, turn.RequestID)
 	alreadyWrote := progErr == nil
 	if !alreadyWrote {
+		if isDispatch && len(s.matchedActionClauses(ctx, turn)) > 1 {
+			return errorResult(batchCoverageError())
+		}
 		if err := evaluateWriteIntentWithCompleted(ctx, s.cfg.Catalog, s.cfg.Tasks, turn, mut, isDispatch, serverCompleted); err != nil {
 			return errorResult(err)
 		}
 	}
 
-	type txTurnLocker interface {
-		LockWritableTurn(context.Context, *sql.Tx, contract.TurnMetadata, time.Time) (contract.TurnContext, error)
-	}
-	lockTx := s.cfg.LockTurn
-	if lockTx == nil {
-		if locker, ok := s.cfg.Turns.(txTurnLocker); ok {
-			lockTx = locker.LockWritableTurn
-		} else {
-			lockTx = turns.LockWritableTurn
-		}
-	}
-
-	req := tasks.TaskWriteRequest{
-		Turn:            turn,
-		Metadata:        meta,
-		Mutation:        mut,
-		ExpectedVersion: expectedVersion,
-		Now:             now,
-		TxLock: func(txCtx context.Context, tx *sql.Tx, lockNow time.Time) (contract.TurnContext, error) {
-			return lockTx(txCtx, tx, meta, lockNow)
-		},
-		MemLock: func(lockCtx context.Context, lockNow time.Time) (contract.TurnContext, error) {
-			return s.cfg.Turns.ResolveTurn(lockCtx, meta, lockNow)
-		},
-	}
+	req := s.writeRequest(turn, meta, now)
+	req.Mutation, req.ExpectedVersion = mut, expectedVersion
 
 	var res contract.TaskResult
 	if isDispatch {
@@ -523,6 +505,32 @@ func (s *Server) callWriteTool(
 		})
 	}
 	return successResult(res)
+}
+
+func (s *Server) writeRequest(turn contract.TurnContext, meta contract.TurnMetadata, now time.Time) tasks.TaskWriteRequest {
+	type txTurnLocker interface {
+		LockWritableTurn(context.Context, *sql.Tx, contract.TurnMetadata, time.Time) (contract.TurnContext, error)
+	}
+	lockTx := s.cfg.LockTurn
+	if lockTx == nil {
+		if locker, ok := s.cfg.Turns.(txTurnLocker); ok {
+			lockTx = locker.LockWritableTurn
+		} else {
+			lockTx = turns.LockWritableTurn
+		}
+	}
+
+	return tasks.TaskWriteRequest{
+		Turn:     turn,
+		Metadata: meta,
+		Now:      now,
+		TxLock: func(txCtx context.Context, tx *sql.Tx, lockNow time.Time) (contract.TurnContext, error) {
+			return lockTx(txCtx, tx, meta, lockNow)
+		},
+		MemLock: func(lockCtx context.Context, lockNow time.Time) (contract.TurnContext, error) {
+			return s.cfg.Turns.ResolveTurn(lockCtx, meta, lockNow)
+		},
+	}
 }
 
 func shouldEmitShortCircuit(isDispatch bool, mutTaskID string, res contract.TaskResult) bool {
@@ -678,15 +686,25 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 // ToolDefinitions returns the MCP tools/list metadata aligned with H01 & contract/tools.go.
 func ToolDefinitions() []map[string]any {
+	commandFields := map[string]any{
+		"device": map[string]any{"type": "string"},
+		"tool":   map[string]any{"type": "string"},
+		"params": map[string]any{"type": "object"},
+	}
+	commandRequired := []string{"device", "tool", "params"}
+	batchItemSchema := map[string]any{
+		"type": "object", "properties": commandFields,
+		"required": commandRequired, "additionalProperties": false,
+	}
 	mutationSchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"device":  map[string]any{"type": "string"},
-			"tool":    map[string]any{"type": "string"},
+			"device":  commandFields["device"],
+			"tool":    commandFields["tool"],
 			"task_id": map[string]any{"type": "string"},
-			"params":  map[string]any{"type": "object"},
+			"params":  commandFields["params"],
 		},
-		"required":             []string{"device", "tool", "params"},
+		"required":             commandRequired,
 		"additionalProperties": false,
 	}
 	return []map[string]any{
@@ -713,6 +731,19 @@ func ToolDefinitions() []map[string]any {
 			"name":        contract.DispatchVehicleCommand,
 			"description": "Dispatch a complete vehicle command. Include task_id only when resuming a uniquely matched pending_reply candidate.",
 			"inputSchema": mutationSchema,
+			"annotations": map[string]any{"readOnlyHint": false},
+		},
+		{
+			"name":        contract.DispatchVehicleBatch,
+			"description": "Submit all independently executable actions in a compound vehicle request together. Each command uses its business tool name and parameters.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"commands": map[string]any{"type": "array", "minItems": 2, "items": batchItemSchema},
+				},
+				"required":             []string{"commands"},
+				"additionalProperties": false,
+			},
 			"annotations": map[string]any{"readOnlyHint": false},
 		},
 		{
@@ -746,7 +777,7 @@ func ToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        contract.SearchVehicleCapabilities,
-			"description": "Search available vehicle capabilities and parameter schemas.",
+			"description": "Find vehicle tools and parameter schemas matching a specific query. Results are query matches. Use vehicle_capability_overview in the turn context to answer which tools the vehicle supports.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

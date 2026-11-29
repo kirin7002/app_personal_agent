@@ -594,7 +594,8 @@ func buildPrecomputedBM25(specs []OperationSpec) *precomputedBM25 {
 	return idx
 }
 
-func splitRecallClauses(text string) []string {
+// RecallClauses splits an utterance at the boundaries used for capability recall.
+func RecallClauses(text string) []string {
 	parts := clauseSplitRe.Split(strings.TrimSpace(text), -1)
 	clauses := make([]string, 0, len(parts))
 	for _, p := range parts {
@@ -942,7 +943,7 @@ func (s *Service) FindCapabilitiesWithTrace(_ context.Context, scope contract.Sc
 		specByOp[sp.Operation] = sp
 	}
 
-	clauses := splitRecallClauses(text)
+	clauses := RecallClauses(text)
 
 	// Fast path: clear unique alias match on single-clause utterances.
 	if len(clauses) == 1 {
