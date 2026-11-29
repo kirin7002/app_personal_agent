@@ -108,3 +108,15 @@ type ResultPlaybackReceipts interface {
 	ResultPlaybackSettled(ctx context.Context, scope Scope, playbackID string, since time.Time) (bool, error)
 	SettleResultPlayback(ctx context.Context, scope Scope, playbackID string, at time.Time) error
 }
+
+type authoritativeSpeechCtxKey struct{}
+
+// WithAuthoritativeSpeech marks a server-approved vehicle status or follow-up
+// question whose words must survive synthesis.
+func WithAuthoritativeSpeech(ctx context.Context) context.Context {
+	return context.WithValue(ctx, authoritativeSpeechCtxKey{}, true)
+}
+
+func IsAuthoritativeSpeech(ctx context.Context) bool {
+	return ctx.Value(authoritativeSpeechCtxKey{}) == true
+}
