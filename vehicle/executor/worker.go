@@ -612,6 +612,10 @@ func FeedbackText(ev contract.VehicleResultEvent) string {
 			if ev.Operation.Device == "window" {
 				return "车窗已打开。"
 			}
+		case "set_power":
+			if ev.Operation.Device == "hvac" {
+				return "空调开关已调整。"
+			}
 		case "set_climate", "set_temperature", "ac_ctrl":
 			return "空调已调整完成。"
 		case "car_window_ctrl":
