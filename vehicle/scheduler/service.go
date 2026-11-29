@@ -62,7 +62,7 @@ var (
 	clockOrFutureIntent = regexp.MustCompile(`明早|明晨|明晚|明天|后天|今晚|每[天日周]|星期[一二三四五六日天]|周[一二三四五六日天]|工作日|(?:(?:[0-9０-９]{1,2}|十[一二]?|[二两三四五六七八九])点(?:钟|半|[0-9０-９一二三四五六七八九十两]+分?)?)|(?:(?:早上|明早|明晚|今晚|今早|凌晨|上午|下午|晚上|夜里|半夜)\s*一点(?:钟|半|[0-9０-９一二三四五六七八九十两]+分?)?)|(?:一点(?:钟|半|[0-9０-９一二三四五六七八九十两]+分))|\b[0-2]?[0-9]:[0-5][0-9]\b|\btomorrow\b|\bat\s+[0-9]|\bevery\s+(?:day|week)\b`)
 
 	// Reminder / timer keywords allowed for creating timers.
-	reminderIntent = regexp.MustCompile(`提醒我|提醒一下|叫我|闹钟|倒计时|定时|预约|稍后提醒|\bremind\s+me\b|\btimer\b|\balarm\b|\bschedule\b`)
+	reminderIntent = regexp.MustCompile(`提醒我|提醒一下|叫我|闹钟|倒计时|计时|定时|预约|稍后提醒|\bremind\s+me\b|\btimer\b|\balarm\b|\bschedule\b`)
 
 	// Legacy conditional helpers retained for backwards compatibility.
 	conditionIntent   = regexp.MustCompile(`如果|低于|高于|小于|大于|不足|不到|超过|以下|以上|不满|比.{1,12}低|满足|\bif\b|\bbelow\b|\bunder\b`)
@@ -157,9 +157,6 @@ func (s *Service) Create(ctx context.Context, turn contract.TurnContext, spec Sp
 	if IsTimerTurn(turn) {
 		return Plan{}, Invalid("scheduled timer runs cannot create new timers")
 	}
-	if !Intent(turn.FinalTranscript.Text) {
-		return Plan{}, Invalid("the current request must explicitly ask for a timer, reminder, or future schedule")
-	}
 
 	validationTime := now
 	// Preserve replay semantics even if time advanced between retries of the same turn.
@@ -180,7 +177,7 @@ func (s *Service) Create(ctx context.Context, turn contract.TurnContext, spec Sp
 	}
 
 	if spec.effectiveKind() == KindConditional {
-		if !conditionIntent.MatchString(strings.ToLower(turn.FinalTranscript.Text)) {
+		if !Intent(turn.FinalTranscript.Text) || !conditionIntent.MatchString(strings.ToLower(turn.FinalTranscript.Text)) {
 			return Plan{}, Invalid("the current request must explicitly ask for a conditional schedule")
 		}
 		transcript := strings.ToLower(turn.FinalTranscript.Text)

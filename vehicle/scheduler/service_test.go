@@ -256,6 +256,33 @@ func TestPromptTimerDispatchesVehicleCommandAndSkipsDuplicateNotification(t *tes
 	}
 }
 
+func TestPromptTimerAcceptsNaturalPhrasingWithoutKeywordGate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)
+	s := fixture(t, filepath.Join(t.TempDir(), "natural-timer.sqlite"))
+	s.Now = func() time.Time { return now }
+
+	for i, text := range []string{"帮我计时30秒", "给我来个三分钟泡面", "过会儿喊我一声"} {
+		turn := contract.TurnContext{VehicleTurn: contract.VehicleTurn{
+			Scope:           contract.Scope{UserID: "user", VehicleID: "car", SessionID: "sess-natural"},
+			RequestID:       "req-natural-" + string(rune('a'+i)),
+			FinalTranscript: contract.FinalTranscript{Text: text},
+		}}
+		plan, err := s.Create(ctx, turn, Spec{
+			Kind:     KindPrompt,
+			Schedule: Schedule{Type: "once", DelaySeconds: 30},
+			TaskText: "提醒用户：30秒计时结束",
+			Summary:  "30秒计时",
+		}, now, nil)
+		if err != nil {
+			t.Fatalf("Create failed for natural phrasing %q: %v", text, err)
+		}
+		if plan.ID == "" {
+			t.Fatalf("expected plan_id for %q", text)
+		}
+	}
+}
+
 func TestPromptTimerRejectsRecursiveCreate(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)

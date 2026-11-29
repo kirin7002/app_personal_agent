@@ -77,9 +77,6 @@ func (s *Server) callScheduledTool(ctx context.Context, name string, meta contra
 		if err := decodeStrictArgs(args, &input); err != nil {
 			return errorResult(err)
 		}
-		if !scheduler.AllowsUpdate(turn.FinalTranscript.Text, input.Operation) {
-			return errorResult(scheduler.Invalid("the current request does not authorize this plan change"))
-		}
 		plan, err := svc.Store.Update(ctx, turn, input.ID, input.Operation, now, scheduler.TurnLock(s.writeRequest(turn, meta, now).TxLock))
 		if err != nil {
 			return errorResult(err)

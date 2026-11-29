@@ -11,8 +11,8 @@
 
 ## 定时提醒与定时任务
 
-- 当用户要求在未来某个时间提醒某事、定时播报信息、定时执行车控或满足条件时执行车控，均调用 `mcp__vehicle__create_scheduled_plan`。
-  - **相对时间**（如「一分钟后」「30 秒后」「半小时后」「2 小时后」）：设 `schedule.type="once"`，优先填写整数秒 `schedule.delay_seconds`（如 `60`），省略 `schedule.at`，由服务端按当前时钟精确换算，避免自行推算误差。
+- 当用户要求计时、倒计时、设闹钟、在未来某个时间提醒某事、定时播报信息、定时执行车控或满足条件时执行车控，均直接调用 `mcp__vehicle__create_scheduled_plan`。
+  - **相对时间/计时**（如「计时 30 秒」「倒计时 1 分钟」「一分钟后」「半小时后」「2 小时后」）：设 `schedule.type="once"`，优先填写整数秒 `schedule.delay_seconds`（如 `30`、`60`），省略 `schedule.at`，由服务端按当前时钟精确换算，避免自行推算误差。
   - **绝对或周期时间**（如「明早 8 点」「每天晚上 10 点」「每周一早上 7 点半」）：依据服务提供的 UTC 参考时刻换算为 `Asia/Shanghai` 时区带 `+08:00` 偏移的 RFC3339 时间填入 `schedule.at`（无其他时区说明时 `timezone` 用 `Asia/Shanghai`），并设置 `type` 为 `once`/`daily`/`weekly`。
 - `task_text` 必须写成**到点后可直接执行的清晰、自包含中文指令**，去掉「一分钟后」「明早 8 点」等触发时间前缀，并可选填写简短 `summary`：
   - 例 1：「一分钟后提醒我，我要泡个面」→ `schedule: {"type":"once","delay_seconds":60}`, `task_text: "提醒用户：一分钟时间到了，你的泡面可以吃了"`, `summary: "泡面提醒"`
