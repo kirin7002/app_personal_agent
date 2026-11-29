@@ -52,6 +52,18 @@ META_HERMES_SESSION_KEY = "vehicle.hermes_session_id"
 META_SHORT_CIRCUIT_KEY = "vehicle.short_circuit"
 
 TRUSTED_VEHICLE_SERVERS = frozenset({"vehicle"})
+VEHICLE_BUSINESS_REJECTION_CODES = frozenset(
+    {
+        "CLARIFICATION_REQUIRED",
+        "TASK_NOT_ELIGIBLE",
+        "TASK_EXPIRED",
+        "TASK_CONFLICT",
+        "INVALID_ARGUMENT",
+        "CAPABILITY_UNAVAILABLE",
+        "IDEMPOTENCY_CONFLICT",
+        "TURN_CONTEXT_INVALID",
+    }
+)
 SHORT_CIRCUIT_TOOLS = frozenset({"dispatch_vehicle_command", "dispatch_vehicle_batch"})
 SHORT_CIRCUIT_FINAL_RESPONSE = "正在处理车辆指令。"
 SHORT_CIRCUIT_EXIT_REASON = "text_response(vehicle_short_circuit)"
@@ -544,6 +556,38 @@ def _patch_session_ingress() -> None:
     ingress_mod._vehicle_turn_binding_patched = True
 
 
+def is_vehicle_business_rejection(server_name: str, result: Any) -> bool:
+    """True when the trusted vehicle MCP server returned a non-retryable business rejection.
+
+    A structured BusinessError with ``retryable: false`` (e.g. CLARIFICATION_REQUIRED or
+    TASK_NOT_ELIGIBLE) proves the Go MCP server is reachable and healthy; it should guide
+    the model to clarify or fix arguments without tripping Hermes's MCP circuit breaker.
+    Retryable server/dependency errors (``retryable: true``) and transport exceptions still
+    count toward the breaker.
+    """
+    if (server_name or "").strip() not in TRUSTED_VEHICLE_SERVERS:
+        return False
+    outer: Any = result
+    if isinstance(outer, str):
+        try:
+            outer = json.loads(outer)
+        except (json.JSONDecodeError, TypeError):
+            return False
+    if not isinstance(outer, dict) or "error" not in outer:
+        return False
+    inner: Any = outer.get("error")
+    if isinstance(inner, str):
+        try:
+            inner = json.loads(inner)
+        except (json.JSONDecodeError, TypeError):
+            return False
+    if not isinstance(inner, dict):
+        return False
+    code = inner.get("code")
+    retryable = inner.get("retryable")
+    return isinstance(code, str) and code in VEHICLE_BUSINESS_REJECTION_CODES and retryable is False
+
+
 def _patch_mcp_handlers() -> None:
     """Carry active turn metadata across mcp-event-loop and into call_tool(..., meta=...)."""
     from tools import mcp_tool_handlers as handlers_mod
@@ -553,6 +597,7 @@ def _patch_mcp_handlers() -> None:
 
     orig_make_tool_handler = handlers_mod._make_tool_handler
     orig_call_tool_racing = handlers_mod._call_tool_racing_stdio_death
+    orig_record_call_outcome = getattr(handlers_mod, "_record_call_outcome", None)
 
     @functools.wraps(orig_call_tool_racing)
     async def wrapped_call_tool_racing(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
@@ -617,6 +662,20 @@ def _patch_mcp_handlers() -> None:
                 _MCP_TARGET.reset(target)
 
         return wrapped_handler
+
+    if callable(orig_record_call_outcome):
+
+        @functools.wraps(orig_record_call_outcome)
+        def wrapped_record_call_outcome(server_name: str, result):
+            if is_vehicle_business_rejection(server_name, result):
+                core = getattr(handlers_mod, "_core", None)
+                reset_fn = getattr(core, "_reset_server_error", None)
+                if callable(reset_fn):
+                    reset_fn(server_name)
+                return result
+            return orig_record_call_outcome(server_name, result)
+
+        handlers_mod._record_call_outcome = wrapped_record_call_outcome
 
     handlers_mod._call_tool_racing_stdio_death = wrapped_call_tool_racing
     handlers_mod._make_tool_handler = wrapped_make_tool_handler

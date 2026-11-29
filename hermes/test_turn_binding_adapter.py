@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
@@ -353,6 +354,64 @@ class TurnBindingAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         # max_turns=0 disables trimming.
         self.assertIs(adapter.trim_conversation_history_to_recent_turns(history, max_turns=0), history)
+
+    def test_vehicle_business_rejections_do_not_trip_hermes_circuit_breaker(self) -> None:
+        counts: dict[str, int] = {"vehicle": 2}
+        bumped: list[tuple[str, bool]] = []
+
+        def fake_bump(server: str, *, application: bool = False) -> None:
+            counts[server] = counts.get(server, 0) + 1
+            bumped.append((server, application))
+
+        def fake_reset(server: str) -> None:
+            counts[server] = 0
+
+        def fake_record(server: str, result: str) -> str:
+            parsed = json.loads(result)
+            if isinstance(parsed, dict) and "error" in parsed:
+                fake_bump(server, application=True)
+            else:
+                fake_reset(server)
+            return result
+
+        tools = ModuleType("tools")
+        handlers = ModuleType("tools.mcp_tool_handlers")
+        handlers._call_tool_racing_stdio_death = AsyncMock()
+        handlers._make_tool_handler = lambda *args, **kwargs: lambda request, **opts: "ok"
+        handlers._record_call_outcome = fake_record
+        handlers._core = SimpleNamespace(_bump_server_error=fake_bump, _reset_server_error=fake_reset)
+        tools.mcp_tool_handlers = handlers
+
+        with patch.dict(sys.modules, {"tools": tools, "tools.mcp_tool_handlers": handlers}):
+            adapter._patch_mcp_handlers()
+
+            # Non-retryable vehicle business rejections must NOT bump the breaker and reset prior count.
+            for code in ("CLARIFICATION_REQUIRED", "TASK_NOT_ELIGIBLE", "TASK_EXPIRED", "INVALID_ARGUMENT", "CAPABILITY_UNAVAILABLE"):
+                payload = json.dumps(
+                    {"error": json.dumps({"code": code, "message": "need clarification", "retryable": False})}
+                )
+                returned = handlers._record_call_outcome("vehicle", payload)
+                self.assertEqual(returned, payload)
+                self.assertEqual(counts.get("vehicle", 0), 0, f"code={code} should not trip breaker")
+            self.assertEqual(bumped, [])
+
+            # Retryable vehicle server/dependency errors MUST still count toward the breaker.
+            retryable_payload = json.dumps(
+                {"error": json.dumps({"code": "CAPABILITY_UNAVAILABLE", "message": "db down", "retryable": True})}
+            )
+            handlers._record_call_outcome("vehicle", retryable_payload)
+            self.assertEqual(counts["vehicle"], 1)
+
+            # Unstructured vehicle errors MUST still count toward the breaker.
+            handlers._record_call_outcome("vehicle", json.dumps({"error": "unexpected internal failure"}))
+            self.assertEqual(counts["vehicle"], 2)
+
+            # Third-party MCP servers MUST remain governed by the normal breaker even with matching JSON.
+            third_party_payload = json.dumps(
+                {"error": json.dumps({"code": "CLARIFICATION_REQUIRED", "message": "x", "retryable": False})}
+            )
+            handlers._record_call_outcome("weather", third_party_payload)
+            self.assertEqual(counts["weather"], 1)
 
 
 if __name__ == "__main__":
