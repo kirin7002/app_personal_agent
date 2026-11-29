@@ -458,3 +458,116 @@ func TestGatewayOnEventResultPlaybackCarriesCommandMeta(t *testing.T) {
 		t.Fatalf("expected running and done result playback events, got %+v", got)
 	}
 }
+
+type fakeNotificationReader struct {
+	notifications []contract.ProactiveNotification
+}
+
+func (f *fakeNotificationReader) ListActiveNotifications(_ context.Context, scope contract.Scope, now time.Time) ([]contract.ProactiveNotification, error) {
+	var out []contract.ProactiveNotification
+	for _, n := range f.notifications {
+		if n.Scope == scope && n.ExpiresAt.After(now) {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+func TestProactiveNotificationPlaybackAndDedupAcrossRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	scope := contract.Scope{UserID: "user", SessionID: "session", VehicleID: "car-1"}
+	backend := &fakeBackend{}
+	notifReader := &fakeNotificationReader{
+		notifications: []contract.ProactiveNotification{{
+			NotificationID: "notif-noodle-1",
+			Scope:          scope,
+			Source:         "scheduler",
+			PlanID:         "plan-1",
+			RunID:          "run-1",
+			Text:           "一分钟时间到了，你的泡面可以吃了。",
+			CreatedAt:      time.Now().UTC(),
+			ExpiresAt:      time.Now().UTC().Add(10 * time.Minute),
+		}},
+	}
+	file := filepath.Join(t.TempDir(), "notify-playback.sqlite")
+
+	var (
+		mu     sync.Mutex
+		events []GatewayEvent
+	)
+	open := func() (*httptest.Server, *tasks.SQLiteStore, func()) {
+		t.Helper()
+		db, err := tasks.OpenSQLite(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := tasks.NewSQLiteStore(db, nil)
+		server := httptest.NewServer(&Gateway{
+			Auth: backend, Media: &fakeFactory{}, Turns: backend, Pending: backend, TTS: backend,
+			Results:       durableResults{fakeBackend: backend, ResultPlaybackReceipts: store},
+			Notifications: notifReader,
+			OnEvent: func(ev GatewayEvent) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		})
+		return server, store, func() {
+			server.Close()
+			db.Close()
+		}
+	}
+
+	first, store, closeFirst := open()
+	defer closeFirst()
+	car, _ := dial(t, ctx, first)
+	stopFrame := until(t, ctx, car, contract.PlaybackStop)
+	if !strings.HasPrefix(stopFrame.PlaybackID, "notify-") {
+		t.Fatalf("expected notify-* playback, got %+v", stopFrame)
+	}
+	write(t, ctx, car, contract.CarFrame{
+		Type: contract.PlaybackAck, PlaybackID: stopFrame.PlaybackID, PlaybackGeneration: stopFrame.PlaybackGeneration,
+	})
+	_ = car.Close(websocket.StatusNormalClosure, "reconnect")
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		settled, err := store.ResultPlaybackSettled(ctx, scope, stopFrame.PlaybackID, time.Now().Add(-time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if settled {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("notification playback ack was not persisted")
+		case <-ticker.C:
+		}
+	}
+	closeFirst()
+
+	mu.Lock()
+	var sawNotifySource bool
+	for _, ev := range events {
+		if ev.Stage == "voice.playback" && ev.PlaybackSource == "notify" && ev.RequestID == "timer-run-1" {
+			sawNotifySource = true
+		}
+	}
+	mu.Unlock()
+	if !sawNotifySource {
+		t.Fatalf("expected voice.playback event with source=notify and request_id=timer-run-1")
+	}
+
+	// Reconnect on a restarted gateway: acknowledged notification must NOT replay.
+	second, _, closeSecond := open()
+	defer closeSecond()
+	car2, gen := dial(t, ctx, second)
+	utterance(t, ctx, car2, gen, "after-notify-turn", 1)
+	next := until(t, ctx, car2, contract.PlaybackStart)
+	if next.PlaybackID == stopFrame.PlaybackID || !strings.HasPrefix(next.PlaybackID, "reply-") {
+		t.Fatalf("acknowledged notification replayed after restart: %+v", next)
+	}
+}

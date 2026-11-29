@@ -15,6 +15,7 @@ import (
 	"github.com/kirin7002/app_personal_agent/contract"
 	"github.com/kirin7002/app_personal_agent/vehicle/executor"
 	"github.com/kirin7002/app_personal_agent/vehicle/mcp"
+	"github.com/kirin7002/app_personal_agent/vehicle/scheduler"
 	"github.com/kirin7002/app_personal_agent/vehicle/turns"
 	"github.com/kirin7002/app_personal_agent/voice/gateway"
 )
@@ -510,6 +511,48 @@ func (b *EventBus) PublishUserMessage(scope contract.Scope, turnID, requestID, c
 	})
 }
 
+func (b *EventBus) HandleSchedulerTrigger(ev scheduler.TriggerEvent) {
+	if !ev.Scope.Valid() || strings.TrimSpace(ev.RunID) == "" {
+		return
+	}
+	label := strings.TrimSpace(ev.Summary)
+	if label == "" {
+		label = strings.TrimSpace(ev.TaskText)
+	}
+	turnID := scheduler.TimerPrefix + ev.RunID
+	b.PublishUserMessage(ev.Scope, turnID, turnID, "scheduler", "⏰ 定时触发："+label)
+}
+
+func (b *EventBus) HandleProactiveNotification(notif contract.ProactiveNotification) {
+	if !notif.Scope.Valid() || strings.TrimSpace(notif.Text) == "" {
+		return
+	}
+	turnID := ""
+	msgID := "notify:" + notif.NotificationID
+	if notif.RunID != "" {
+		turnID = scheduler.TimerPrefix + notif.RunID
+		msgID = "assistant:" + turnID
+	}
+	b.Publish(notif.Scope, "message.upsert", map[string]any{
+		"message_id":      msgID,
+		"notification_id": notif.NotificationID,
+		"turn_id":         turnID,
+		"request_id":      turnID,
+		"role":            "assistant",
+		"channel":         "scheduler",
+		"status":          "completed",
+		"text":            notif.Text,
+	})
+	b.Publish(notif.Scope, "timer.triggered", map[string]any{
+		"notification_id": notif.NotificationID,
+		"plan_id":         notif.PlanID,
+		"run_id":          notif.RunID,
+		"turn_id":         turnID,
+		"text":            notif.Text,
+		"created_at":      notif.CreatedAt.UTC().Format(time.RFC3339Nano),
+	})
+}
+
 func (b *EventBus) HandleTurnEvent(ev turns.TurnEvent) {
 	if !ev.Scope.Valid() {
 		return
@@ -954,8 +997,11 @@ func (b *EventBus) HandleMCPToolEvent(ev mcp.ToolAuditEvent) {
 		return
 	}
 	channel := "voice"
-	if strings.HasPrefix(ev.TurnID, "text-") {
+	switch {
+	case strings.HasPrefix(ev.TurnID, "text-"):
 		channel = "text"
+	case strings.HasPrefix(ev.TurnID, scheduler.TimerPrefix):
+		channel = "scheduler"
 	}
 	detail := ev.ToolName
 	if dev, _ := ev.Arguments["device"].(string); dev != "" {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/kirin7002/app_personal_agent/contract"
 	"github.com/kirin7002/app_personal_agent/vehicle/catalog"
+	"github.com/kirin7002/app_personal_agent/vehicle/scheduler"
 	"github.com/kirin7002/app_personal_agent/vehicle/tasks"
 )
 
@@ -60,7 +61,11 @@ func (s *Server) callBatchTool(ctx context.Context, meta contract.TurnMetadata, 
 		if len(input.Commands) < 2 {
 			return errorResult(batchCoverageError())
 		}
-		raw := turn.FinalTranscript.Text
+		guardTurn := turn
+		if scheduler.IsTimerTurn(turn) {
+			guardTurn = scheduler.ActionClauseTurn(turn)
+		}
+		raw := guardTurn.FinalTranscript.Text
 		if hasGlobalCancel(raw) {
 			return errorResult(batchCoverageError())
 		}
@@ -69,7 +74,7 @@ func (s *Server) callBatchTool(ctx context.Context, meta contract.TurnMetadata, 
 			(strings.Contains(raw, "等") && strings.Contains(raw, "再")) {
 			return errorResult(&contract.BusinessError{Code: contract.ClarificationRequired, Message: "这组动作有先后要求，请逐项提交"})
 		}
-		clauses := s.matchedActionClauses(ctx, turn)
+		clauses := s.matchedActionClauses(ctx, guardTurn)
 		submitted := make(map[contract.Operation]bool, len(input.Commands))
 		for i, command := range input.Commands {
 			spec, _, err := s.cfg.Catalog.LookupOperation(turn.Scope.VehicleID, command.Operation)
@@ -84,7 +89,7 @@ func (s *Server) callBatchTool(ctx context.Context, meta contract.TurnMetadata, 
 				return errorResult(err)
 			}
 			command.Params = completed.Params
-			validationTurn := turn
+			validationTurn := guardTurn
 			if clause := clauses[command.Operation]; clause != "" {
 				// Preserve the existing negative-intent check on the full utterance.
 				if _, err := evaluateNegation(raw, spec); err != nil {

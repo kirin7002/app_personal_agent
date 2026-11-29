@@ -362,12 +362,22 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 	}
 
 	scheduled := &scheduler.Service{
-		Store: planStore, Runs: hermesClient, Tasks: taskStore, Validator: validator,
+		Store: planStore, Turns: turnService, Runs: hermesClient, Tasks: taskStore, Validator: validator,
 		VehicleState: func(_ context.Context, scope contract.Scope) (bool, bool) {
-			// The demo has one durable configured binding. The real business MCP
-			// has no vehicle presence API yet, so it cannot confirm availability.
+			// The demo has one durable configured binding. Allow scheduled
+			// commands whenever a vehicle dispatch channel is configured.
 			bound := scope.UserID == cfg.DemoUserID && scope.VehicleID == cfg.DemoVehicleID
-			return bound, bound && simChannel != nil
+			return bound, bound && channel != nil
+		},
+		OnTrigger: eventBus.HandleSchedulerTrigger,
+		OnNotification: func(notif contract.ProactiveNotification) {
+			logger.Info("proactive notification emitted",
+				"notification_id", notif.NotificationID,
+				"plan_id", notif.PlanID,
+				"run_id", notif.RunID,
+				"vehicle_id", notif.Scope.VehicleID,
+			)
+			eventBus.HandleProactiveNotification(notif)
 		},
 		OnCommand: func(string) { worker.Notify() },
 		OnError:   func(err error) { logger.Warn("scheduled task error", "error", err) },
@@ -463,11 +473,12 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 	})))
 	if voiceEnabled {
 		gw := &gateway.Gateway{
-			Auth:    auth,
-			Media:   qwenFactory,
-			Turns:   turnService,
-			Pending: taskStore,
-			Results: taskStore,
+			Auth:          auth,
+			Media:         qwenFactory,
+			Turns:         turnService,
+			Pending:       taskStore,
+			Results:       taskStore,
+			Notifications: planStore,
 			Commands: gateway.CommandStatusFunc(func(ctx context.Context, commandID string) (contract.Status, error) {
 				cmd, err := taskStore.GetCommand(ctx, commandID)
 				if err != nil {

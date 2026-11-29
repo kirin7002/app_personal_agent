@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/kirin7002/app_personal_agent/contract"
 	"github.com/kirin7002/app_personal_agent/vehicle/runs"
@@ -93,10 +95,14 @@ func (s *Service) emitEvent(ctx context.Context, ev TurnEvent) {
 }
 
 func turnChannel(turn contract.VehicleTurn) string {
-	if turn.FinalTranscript.ProviderSessionID == "text" {
+	switch turn.FinalTranscript.ProviderSessionID {
+	case "text":
 		return "text"
+	case "scheduler":
+		return "scheduler"
+	default:
+		return "voice"
 	}
-	return "voice"
 }
 
 func (s *Service) now() time.Time {
@@ -132,7 +138,69 @@ func (s *Service) ListPending(ctx context.Context, scope contract.Scope, now tim
 	return active[:min(len(active), contract.PendingLimit)], nil
 }
 
+type turnOptions struct {
+	hermesSessionID    string
+	skipPending        bool
+	timeout            time.Duration
+	scheduledPrefix    string
+	skipScheduledReply bool
+}
+
 func (s *Service) HandleVehicleTurn(ctx context.Context, turn contract.VehicleTurn) (contract.SpeechReply, error) {
+	return s.handleTurn(ctx, turn, turnOptions{timeout: 90 * time.Second})
+}
+
+// HandleScheduledTurn executes a due background timer in an isolated Hermes
+// session while keeping the originating user's Scope so vehicle commands,
+// telemetry, SSE events, and proactive voice playback route back accurately.
+func (s *Service) HandleScheduledTurn(ctx context.Context, req contract.ScheduledTurnRequest) (contract.SpeechReply, error) {
+	taskText := strings.TrimSpace(req.TaskText)
+	if !req.Scope.Valid() || strings.TrimSpace(req.PlanID) == "" || strings.TrimSpace(req.RunID) == "" || taskText == "" {
+		return contract.SpeechReply{}, &contract.BusinessError{Code: contract.InvalidArgument, Message: "invalid scheduled turn request"}
+	}
+	tz := strings.TrimSpace(req.Timezone)
+	if tz == "" {
+		tz = "Asia/Shanghai"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		loc = time.UTC
+		tz = "UTC"
+	}
+	triggerAt := req.ScheduledAt
+	if triggerAt.IsZero() {
+		triggerAt = s.now()
+	}
+	prefix := fmt.Sprintf(
+		"[定时任务自动触发] 当前已到达用户预先设定的执行时间（%s %s）。\n"+
+			"请直接执行用户输入中的任务指令，可以调用任何需要的已注册工具（车控、车况、车书、联网搜索、实时天气等）；如果只需提醒或播报，请直接输出简短、自然的中文口语播报内容。\n"+
+			"硬约束：\n"+
+			"1. 本次为后台自动触发，禁止向用户反问或调用 create_vehicle_task 发起追问。\n"+
+			"2. 禁止再次调用 create_scheduled_plan 创建新的定时任务。\n"+
+			"3. 如果任务包含条件且条件不满足，不要执行车控动作，简短口语说明当前情况即可。\n\n",
+		triggerAt.In(loc).Format("2006-01-02 15:04:05"), tz,
+	)
+	turnID := "timer-" + req.RunID
+	turn := contract.VehicleTurn{
+		Scope:       req.Scope,
+		VoiceTurnID: turnID,
+		RequestID:   turnID,
+		FinalTranscript: contract.FinalTranscript{
+			ProviderSessionID: "scheduler",
+			InputItemID:       req.RunID,
+			Text:              taskText,
+		},
+	}
+	return s.handleTurn(ctx, turn, turnOptions{
+		hermesSessionID:    "timer-" + req.PlanID + "-" + req.RunID,
+		skipPending:        true,
+		timeout:            60 * time.Second,
+		scheduledPrefix:    prefix,
+		skipScheduledReply: true,
+	})
+}
+
+func (s *Service) handleTurn(ctx context.Context, turn contract.VehicleTurn, opts turnOptions) (contract.SpeechReply, error) {
 	if !turn.Scope.Valid() || len(turn.VoiceTurnID) == 0 || len(turn.VoiceTurnID) > 128 ||
 		len(turn.RequestID) == 0 || len(turn.RequestID) > 128 || turn.FinalTranscript.ProviderSessionID == "" ||
 		turn.FinalTranscript.InputItemID == "" || strings.TrimSpace(turn.FinalTranscript.Text) == "" ||
@@ -142,7 +210,11 @@ func (s *Service) HandleVehicleTurn(ctx context.Context, turn contract.VehicleTu
 	if s.Store == nil || s.Runs == nil || s.Progress == nil || s.Capabilities == nil {
 		return contract.SpeechReply{}, errors.New("vehicle turn dependencies are required")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	timeout := opts.timeout
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	unlock, err := s.Store.LockScope(ctx, turn.Scope)
 	if err != nil {
@@ -152,7 +224,7 @@ func (s *Service) HandleVehicleTurn(ctx context.Context, turn contract.VehicleTu
 
 	record, err := s.Store.Get(ctx, turn.Scope, turn.VoiceTurnID)
 	if errors.Is(err, ErrNotFound) {
-		record, err = s.register(ctx, turn)
+		record, err = s.registerWithOptions(ctx, turn, opts)
 	}
 	if err != nil {
 		return contract.SpeechReply{}, err
@@ -174,7 +246,7 @@ func (s *Service) HandleVehicleTurn(ctx context.Context, turn contract.VehicleTu
 			return contract.SpeechReply{}, saveErr
 		}
 	}
-	reply, err := s.reply(ctx, record, run, err)
+	reply, err := s.reply(ctx, record, run, err, opts)
 	if err != nil {
 		return contract.SpeechReply{}, err
 	}
@@ -193,11 +265,23 @@ func (s *Service) HandleVehicleTurn(ctx context.Context, turn contract.VehicleTu
 }
 
 func (s *Service) register(ctx context.Context, turn contract.VehicleTurn) (Record, error) {
+	return s.registerWithOptions(ctx, turn, turnOptions{})
+}
+
+func (s *Service) registerWithOptions(ctx context.Context, turn contract.VehicleTurn, opts turnOptions) (Record, error) {
 	now := s.now()
 	recallStart := time.Now().UTC()
-	pending, err := s.ListPending(ctx, turn.Scope, now)
-	if err != nil {
-		return Record{}, err
+	var (
+		pending []contract.PendingCandidate
+		err     error
+	)
+	if !opts.skipPending {
+		pending, err = s.ListPending(ctx, turn.Scope, now)
+		if err != nil {
+			return Record{}, err
+		}
+	} else {
+		pending = []contract.PendingCandidate{}
 	}
 	capabilities, err := s.Capabilities.FindCapabilities(ctx, turn.Scope, turn.FinalTranscript.Text)
 	if err != nil {
@@ -254,7 +338,10 @@ func (s *Service) register(ctx context.Context, turn contract.VehicleTurn) (Reco
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expiresAt) {
 		expiresAt = deadline
 	}
-	hermesSession := "vehicle-" + scopeKey(turn.Scope)
+	hermesSession := opts.hermesSessionID
+	if hermesSession == "" {
+		hermesSession = "vehicle-" + scopeKey(turn.Scope)
+	}
 	record := Record{
 		Context: contract.TurnContext{
 			VehicleTurn: turn, HermesSessionID: hermesSession,
@@ -262,7 +349,7 @@ func (s *Service) register(ctx context.Context, turn contract.VehicleTurn) (Reco
 		},
 		Payload: runs.StartRequest{
 			SessionID: hermesSession, Input: turn.FinalTranscript.Text,
-			Instructions: s.Instructions + "\nCurrent reference time in UTC: " + now.Format(time.RFC3339) + ".\n" +
+			Instructions: opts.scheduledPrefix + s.Instructions + "\nCurrent reference time in UTC: " + now.Format(time.RFC3339) + ".\n" +
 				"When the user asks what capabilities or vehicle controls you support, answer directly and completely from vehicle_capability_overview WITHOUT calling search_vehicle_capabilities, and never infer unsupported features from candidate_tools. candidate_tools and search_vehicle_capabilities are only for looking up parameter schemas for a specific action. Continue a task only when uniquely matched; ask for a clarification otherwise. Only the vehicle result event confirms completion.\n" + string(instructions),
 		},
 		IdempotencyKey: rand.Text(),
@@ -414,7 +501,7 @@ func (s *Service) run(ctx context.Context, record *Record) (runs.Run, error) {
 	return res, err
 }
 
-func (s *Service) reply(ctx context.Context, record Record, run runs.Run, runErr error) (contract.SpeechReply, error) {
+func (s *Service) reply(ctx context.Context, record Record, run runs.Run, runErr error, opts turnOptions) (contract.SpeechReply, error) {
 	replyStart := time.Now().UTC()
 	binding := record.Context
 	reply := contract.SpeechReply{VoiceTurnID: binding.VoiceTurnID, RequestID: binding.RequestID, RunID: record.RunID}
@@ -458,7 +545,7 @@ func (s *Service) reply(ctx context.Context, record Record, run runs.Run, runErr
 	}
 	progress, err := s.Progress.ReadTurnProgress(ctx, binding.Scope, binding.RequestID)
 	if errors.Is(err, contract.ErrTurnHasNoWrite) {
-		if s.ScheduledReply != nil {
+		if !opts.skipScheduledReply && s.ScheduledReply != nil {
 			text, err := s.ScheduledReply(ctx, binding)
 			if err != nil {
 				return emitReply(reply, err)

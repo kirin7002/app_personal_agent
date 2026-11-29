@@ -37,7 +37,7 @@ type GatewayEvent struct {
 	Route           string // "native_s2s" or "vehicle_hermes"
 	PendingCount    int
 	PlaybackID      string
-	PlaybackSource  string // "native", "reply", "result"
+	PlaybackSource  string // "native", "reply", "result", "notify"
 	PlaybackReason  string
 	AudioDurationMs int64
 	ErrorMessage    string
@@ -58,15 +58,16 @@ func (f CommandStatusFunc) ReadCommandStatus(ctx context.Context, commandID stri
 }
 
 type Gateway struct {
-	Auth     contract.Authenticator
-	Media    contract.S2SFactory
-	Turns    contract.TurnHandler
-	Pending  contract.PendingReader
-	Results  contract.ResultReader
-	Commands CommandStatusReader
-	TTS      contract.SpeechSynthesizer
-	Logger   *slog.Logger
-	OnEvent  func(GatewayEvent)
+	Auth          contract.Authenticator
+	Media         contract.S2SFactory
+	Turns         contract.TurnHandler
+	Pending       contract.PendingReader
+	Results       contract.ResultReader
+	Notifications contract.NotificationReader
+	Commands      CommandStatusReader
+	TTS           contract.SpeechSynthesizer
+	Logger        *slog.Logger
+	OnEvent       func(GatewayEvent)
 
 	// AcceptWaitTimeout bounds how long the gateway waits for downstream acceptance
 	// ("executing") or a terminal result after a command is registered. Defaults to

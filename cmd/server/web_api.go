@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kirin7002/app_personal_agent/contract"
+	"github.com/kirin7002/app_personal_agent/vehicle/scheduler"
 	"github.com/kirin7002/app_personal_agent/vehicle/tasks"
 )
 
@@ -210,19 +211,31 @@ func (a *demoApp) handleAPIState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cursor, messages, processSteps := a.events.Snapshot(scope)
+	scheduledPlans := []scheduler.Plan{}
+	notifications := []contract.ProactiveNotification{}
+	if a.scheduled != nil && a.scheduled.Store != nil {
+		if list, listErr := a.scheduled.Store.List(r.Context(), scope); listErr == nil && list != nil {
+			scheduledPlans = list
+		}
+		if list, listErr := a.scheduled.Store.ListActiveNotifications(r.Context(), scope, now); listErr == nil && list != nil {
+			notifications = list
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"cursor":          cursor,
-		"scope":           scope,
-		"telemetry":       signals,
-		"pending_tasks":   pending,
-		"recent_tasks":    recentTasks,
-		"active_commands": activeCommands,
-		"vehicle_results": results,
-		"messages":        messages,
-		"process_steps":   processSteps,
+		"cursor":                  cursor,
+		"scope":                   scope,
+		"telemetry":               signals,
+		"pending_tasks":           pending,
+		"recent_tasks":            recentTasks,
+		"active_commands":         activeCommands,
+		"vehicle_results":         results,
+		"scheduled_plans":         scheduledPlans,
+		"proactive_notifications": notifications,
+		"messages":                messages,
+		"process_steps":           processSteps,
 	})
 }
 

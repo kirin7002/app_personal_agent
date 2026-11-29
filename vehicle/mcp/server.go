@@ -328,8 +328,8 @@ func (s *Server) handleToolCall(ctx context.Context, hdr http.Header, rawParams 
 		if err != nil {
 			return finishAudit(errorResult(err))
 		}
-		if scheduler.Intent(turn.FinalTranscript.Text) {
-			return finishAudit(errorResult(scheduler.Invalid("conditional scheduling must use the scheduled plan tool")))
+		if !scheduler.IsTimerTurn(turn) && scheduler.BlocksImmediateDispatch(turn.FinalTranscript.Text) && !isBuiltInVehicleScheduleTool(params.Name, params.Arguments) {
+			return finishAudit(errorResult(scheduler.Invalid("future scheduled requests must use the scheduled plan tool instead of executing immediately")))
 		}
 	}
 
@@ -459,6 +459,12 @@ func (s *Server) callWriteTool(
 	if err != nil {
 		return errorResult(err)
 	}
+	if !isDispatch && scheduler.IsTimerTurn(turn) {
+		return errorResult(&contract.BusinessError{
+			Code:    contract.InvalidArgument,
+			Message: "定时任务为后台自动触发，无法发起追问，请直接播报说明缺少的参数或情况",
+		})
+	}
 
 	// Candidate membership & expected version check from this turn's immutable snapshot.
 	var expectedVersion uint64
@@ -497,10 +503,14 @@ func (s *Server) callWriteTool(
 	_, progErr := s.cfg.Tasks.ReadTurnProgress(ctx, turn.Scope, turn.RequestID)
 	alreadyWrote := progErr == nil
 	if !alreadyWrote {
-		if isDispatch && len(s.matchedActionClauses(ctx, turn)) > 1 {
+		guardTurn := turn
+		if scheduler.IsTimerTurn(turn) {
+			guardTurn = scheduler.ActionClauseTurn(turn)
+		}
+		if isDispatch && len(s.matchedActionClauses(ctx, guardTurn)) > 1 {
 			return errorResult(batchCoverageError())
 		}
-		if err := evaluateWriteIntentWithCompleted(ctx, s.cfg.Catalog, s.cfg.Tasks, turn, mut, isDispatch, serverCompleted); err != nil {
+		if err := evaluateWriteIntentWithCompleted(ctx, s.cfg.Catalog, s.cfg.Tasks, guardTurn, mut, isDispatch, serverCompleted); err != nil {
 			return errorResult(err)
 		}
 	}
@@ -551,6 +561,19 @@ func (s *Server) writeRequest(turn contract.TurnContext, meta contract.TurnMetad
 		MemLock: func(lockCtx context.Context, lockNow time.Time) (contract.TurnContext, error) {
 			return s.cfg.Turns.ResolveTurn(lockCtx, meta, lockNow)
 		},
+	}
+}
+
+func isBuiltInVehicleScheduleTool(mcpName string, args map[string]any) bool {
+	if mcpName != contract.DispatchVehicleCommand && mcpName != contract.CreateVehicleTask {
+		return false
+	}
+	tool, _ := args["tool"].(string)
+	switch strings.TrimSpace(tool) {
+	case "timed_charge_ctrl", "vehicle_prep_ctrl":
+		return true
+	default:
+		return false
 	}
 }
 

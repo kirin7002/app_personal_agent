@@ -21,6 +21,7 @@ doc/
 | [optimization-roadmap.md](./design/optimization-roadmap.md) | 架构优化路线图（P0/P1/P2 优先级、反模式红线与验收指标） |
 | [web-demo-interface-design.md](./design/web-demo-interface-design.md) | Web Demo 前端页面与后端执行过程 SSE 接口设计 |
 | [web-demo-implementation-plan.md](./design/web-demo-implementation-plan.md) | Web Demo 与 SSE 执行过程双 Agent 实施任务拆分（W01–W06） |
+| [generic-timer-scheduler-optimization.md](./design/generic-timer-scheduler-optimization.md) | 通用定时器底座优化设计（阶段 1 Demo 放开全任务执行 + 主动播报，阶段 2 生产安全收口） |
 
 ## 2. 模块交付与验证报告（`tasks/`）
 

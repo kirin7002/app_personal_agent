@@ -74,6 +74,10 @@ func (s *Service) WeatherHandler(token string) http.Handler {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		if spec.Condition == nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
 		city := normalizeCity(spec.Condition.City)
 		obs, err := decodeWeather(callback.Result)
 		if err != nil || normalizeCity(callback.Area) != city || normalizeCity(obs.City) != city ||

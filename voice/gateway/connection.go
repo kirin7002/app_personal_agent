@@ -545,6 +545,8 @@ func playbackSource(id string) string {
 		return "reply"
 	case strings.HasPrefix(id, "result-"):
 		return "result"
+	case strings.HasPrefix(id, "notify-"):
+		return "notify"
 	default:
 		return "unknown"
 	}
@@ -639,7 +641,7 @@ func (c *connection) settlePlayback(id string, generation uint64) {
 	if !c.state.canSettle(id, generation) {
 		return
 	}
-	if c.receipts != nil && strings.HasPrefix(id, "result-") {
+	if c.receipts != nil && (strings.HasPrefix(id, "result-") || strings.HasPrefix(id, "notify-")) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 2*time.Second)
 		defer cancel()
 		now := time.Now().UTC()
@@ -742,7 +744,31 @@ func (c *connection) refreshResults(play bool) []contract.VehicleResultEvent {
 			break
 		}
 	}
+	c.playProactiveNotifications(ctx, since)
 	return filtered
+}
+
+func (c *connection) playProactiveNotifications(ctx context.Context, since time.Time) {
+	if c.gateway.Notifications == nil || c.current != nil || c.recording != nil || c.playing != nil {
+		return
+	}
+	notifications, err := c.gateway.Notifications.ListActiveNotifications(ctx, c.scope, time.Now().UTC())
+	if err != nil {
+		return
+	}
+	for _, notif := range notifications {
+		if notif.Scope != c.scope || notif.NotificationID == "" || strings.TrimSpace(notif.Text) == "" {
+			continue
+		}
+		id := "notify-" + digest(c.scope.UserID, c.scope.SessionID, c.scope.VehicleID, notif.NotificationID)
+		reqID := ""
+		if notif.RunID != "" {
+			reqID = "timer-" + notif.RunID
+		}
+		if c.startResultFeedback(ctx, since, id, reqID, "", "", notif.Text) {
+			break
+		}
+	}
 }
 
 func spokenTurnReply(reply contract.SpeechReply) string {

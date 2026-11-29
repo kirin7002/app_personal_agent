@@ -213,6 +213,36 @@ type DispatchEventReader interface {
 	ListVehicleDispatchEvents(ctx context.Context, scope Scope, since time.Time) ([]VehicleResultEvent, error)
 }
 
+// ScheduledTurnRequest triggers an isolated background Hermes turn when a
+// durable scheduled timer becomes due.
+type ScheduledTurnRequest struct {
+	Scope       Scope
+	PlanID      string
+	RunID       string
+	TaskText    string
+	ScheduledAt time.Time
+	Timezone    string
+}
+
+// ProactiveNotification is a durable text/speech notification produced outside
+// a vehicle command outbox receipt (such as a due timer reminder or broadcast).
+type ProactiveNotification struct {
+	NotificationID string    `json:"notification_id"`
+	Scope          Scope     `json:"scope"`
+	Source         string    `json:"source"`
+	PlanID         string    `json:"plan_id,omitempty"`
+	RunID          string    `json:"run_id,omitempty"`
+	Text           string    `json:"text"`
+	CreatedAt      time.Time `json:"created_at"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
+// NotificationReader lists active proactive notifications in an authenticated
+// scope. Consumers deduplicate playback by NotificationID.
+type NotificationReader interface {
+	ListActiveNotifications(ctx context.Context, scope Scope, now time.Time) ([]ProactiveNotification, error)
+}
+
 // TurnRegistry is the trusted turn lookup used by MCP after authenticating the caller.
 // Any mutation rechecks the handle, the session binding, expiry and cancellation
 // inside its write transaction, along with the one-write-per-turn constraint.
