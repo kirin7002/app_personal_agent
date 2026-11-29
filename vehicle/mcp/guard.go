@@ -185,6 +185,18 @@ func evaluateWriteIntent(
 	mut contract.TaskMutation,
 	isDispatch bool,
 ) error {
+	return evaluateWriteIntentWithCompleted(ctx, cat, store, turn, mut, isDispatch, nil)
+}
+
+func evaluateWriteIntentWithCompleted(
+	ctx context.Context,
+	cat *catalog.Service,
+	store tasks.Store,
+	turn contract.TurnContext,
+	mut contract.TaskMutation,
+	isDispatch bool,
+	serverCompleted map[string]string,
+) error {
 	text := strings.TrimSpace(turn.FinalTranscript.Text)
 	if text == "" {
 		return &contract.BusinessError{
@@ -243,7 +255,7 @@ func evaluateWriteIntent(
 				Message: "缺少明确车控动作，请说明要执行的操作",
 			}
 		}
-		return verifyUtteranceAlignment(targetSpec, positiveText, mut, nil, isDispatch)
+		return verifyUtteranceAlignment(targetSpec, positiveText, mut, nil, isDispatch, serverCompleted)
 	}
 
 	// 4. Resuming / partially completing a pending candidate (task_id != "").
@@ -270,7 +282,7 @@ func evaluateWriteIntent(
 		}
 	}
 
-	return verifyUtteranceAlignment(targetSpec, positiveText, mut, &target, isDispatch)
+	return verifyUtteranceAlignment(targetSpec, positiveText, mut, &target, isDispatch, serverCompleted)
 }
 
 func containsAny(text string, phrases []string) bool {
@@ -401,6 +413,7 @@ func verifyUtteranceAlignment(
 	mut contract.TaskMutation,
 	target *tasks.TaskRecord,
 	isDispatch bool,
+	serverCompleted map[string]string,
 ) error {
 	// 1. Check verb conflict against operation's declared positive/conflict verbs.
 	if spec.Guard != nil && len(spec.Guard.ConflictVerbs) > 0 {
@@ -444,6 +457,12 @@ func verifyUtteranceAlignment(
 		if alreadyKnownValue(target, k, rawVal) {
 			continue
 		}
+		if _, completedByServer := serverCompleted[k]; completedByServer {
+			if err := verifyServerCompletedField(f, text, rawVal); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := verifyFieldAlignment(f, text, rawVal, hasImpliedOnSignal); err != nil {
 			return err
 		}
@@ -462,6 +481,25 @@ func verifyUtteranceAlignment(
 					Code:    contract.InvalidArgument,
 					Message: fmt.Sprintf("missing required parameter %s", f.Name),
 				}
+			}
+		}
+	}
+	return nil
+}
+
+func verifyServerCompletedField(f catalog.FieldSpec, text string, completedVal any) error {
+	if f.Name == "power" {
+		subStr, _ := completedVal.(string)
+		if subStr == "on" && containsAny(text, []string{"关闭空调", "关空调", "关掉空调", "空调关"}) {
+			return &contract.BusinessError{
+				Code:    contract.ClarificationRequired,
+				Message: "用户原话要求关闭空调，与补全后的参数冲突",
+			}
+		}
+		if subStr == "off" && containsAny(text, []string{"打开空调", "开空调", "开启空调", "空调开"}) {
+			return &contract.BusinessError{
+				Code:    contract.ClarificationRequired,
+				Message: "用户原话要求打开空调，与补全后的参数冲突",
 			}
 		}
 	}

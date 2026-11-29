@@ -26,6 +26,7 @@ const (
 	MCPProtocolVersion   = "2025-11-25"
 	MetaTurnHandleKey    = "vehicle.turn_handle"
 	MetaHermesSessionKey = "vehicle.hermes_session_id"
+	MetaShortCircuitKey  = "vehicle.short_circuit"
 )
 
 var forbiddenIdentityArgs = map[string]bool{
@@ -59,6 +60,7 @@ type ToolAuditEvent struct {
 	TaskID       string
 	CommandID    string
 	WriteStatus  contract.Status
+	ShortCircuit bool
 }
 
 // Config configures the H04 Go MCP HTTP server.
@@ -84,6 +86,9 @@ type Config struct {
 	// OnToolCall is an optional read-only observer notified at the start and end
 	// of every tools/call invocation with sanitized arguments and structured output.
 	OnToolCall func(ToolAuditEvent)
+	// OnCommandEnqueued is an optional non-blocking hook invoked immediately after a
+	// new dispatch command is persisted to the outbox so the executor worker can wake up.
+	OnCommandEnqueued func(commandID string)
 }
 
 type Server struct {
@@ -248,6 +253,11 @@ func (s *Server) handleToolCall(ctx context.Context, hdr http.Header, rawParams 
 		if isErr, _ := res["isError"].(bool); isErr {
 			ev.IsError = true
 			ev.Status = "error"
+		}
+		if resMeta, ok := res["_meta"].(map[string]any); ok {
+			if scFlag, ok := resMeta[MetaShortCircuitKey].(bool); ok && scFlag {
+				ev.ShortCircuit = true
+			}
 		}
 		if sc, ok := res["structuredContent"]; ok {
 			ev.Output = sanitizeAuditValue(sc)
@@ -446,13 +456,25 @@ func (s *Server) callWriteTool(
 		}
 	}
 
+	// Server-side deterministic field completion (e.g., ac_ctrl.power from trusted
+	// telemetry & business rules, charger_unlock_ctrl.operate) runs before intent
+	// alignment and outbox persistence so fingerprint, validation, and downstream
+	// payloads share the exact same canonical parameters.
+	var serverCompleted map[string]string
+	if isDispatch && s.cfg.Catalog != nil {
+		if completion, compErr := s.cfg.Catalog.CompleteServerFields(ctx, turn.Scope, mut.Operation, mut.Params, now); compErr == nil {
+			mut.Params = completion.Params
+			serverCompleted = completion.CompletedFields
+		}
+	}
+
 	// If this turn already has a persisted write, skip live-candidate intent checks so H03's
 	// transactional idempotency check returns either the exact replayed TaskResult (same params)
 	// or IDEMPOTENCY_CONFLICT (different params).
 	_, progErr := s.cfg.Tasks.ReadTurnProgress(ctx, turn.Scope, turn.RequestID)
 	alreadyWrote := progErr == nil
 	if !alreadyWrote {
-		if err := evaluateWriteIntent(ctx, s.cfg.Catalog, s.cfg.Tasks, turn, mut, isDispatch); err != nil {
+		if err := evaluateWriteIntentWithCompleted(ctx, s.cfg.Catalog, s.cfg.Tasks, turn, mut, isDispatch, serverCompleted); err != nil {
 			return errorResult(err)
 		}
 	}
@@ -492,7 +514,23 @@ func (s *Server) callWriteTool(
 	if err != nil {
 		return errorResult(err)
 	}
+	if !alreadyWrote && isDispatch && strings.TrimSpace(res.CommandID) != "" && s.cfg.OnCommandEnqueued != nil {
+		s.cfg.OnCommandEnqueued(res.CommandID)
+	}
+	if shouldEmitShortCircuit(isDispatch, mut.TaskID, res) {
+		return successResultWithMeta(res, map[string]any{
+			MetaShortCircuitKey: true,
+		})
+	}
 	return successResult(res)
+}
+
+func shouldEmitShortCircuit(isDispatch bool, mutTaskID string, res contract.TaskResult) bool {
+	return isDispatch &&
+		strings.TrimSpace(mutTaskID) == "" &&
+		res.Status == contract.PendingDispatch &&
+		strings.TrimSpace(res.TaskID) != "" &&
+		strings.TrimSpace(res.CommandID) != ""
 }
 
 func (s *Server) callListTasks(ctx context.Context, meta contract.TurnMetadata, args map[string]any, now time.Time) map[string]any {
@@ -593,8 +631,12 @@ func decodeStrictArgs(args map[string]any, dst any) error {
 }
 
 func successResult(payload any) map[string]any {
+	return successResultWithMeta(payload, nil)
+}
+
+func successResultWithMeta(payload any, meta map[string]any) map[string]any {
 	raw, _ := json.Marshal(payload)
-	return map[string]any{
+	res := map[string]any{
 		"content": []map[string]any{{
 			"type": "text",
 			"text": string(raw),
@@ -602,6 +644,10 @@ func successResult(payload any) map[string]any {
 		"structuredContent": payload,
 		"isError":           false,
 	}
+	if len(meta) > 0 {
+		res["_meta"] = meta
+	}
+	return res
 }
 
 func errorResult(err error) map[string]any {
