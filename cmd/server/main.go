@@ -44,10 +44,20 @@ type config struct {
 	HermesAPIKey     string
 	MCPServiceToken  string
 	DemoAuthToken    string
-	DemoUserID       string
-	DemoVehicleID    string
-	PromptFile       string
-	SimMode          string
+	DemoUserID          string
+	DemoVehicleID       string
+	CatalogMode         string
+	CatalogFile         string
+	DisabledTools       string
+	PromptFile          string
+	ChannelMode         string
+	BusinessMCPURL      string
+	BusinessMCPToken    string
+	BusinessConfirmURL  string
+	BusinessQueryURL    string
+	BusinessDeviceKey   string
+	ReceiptWebhookToken string
+	SimMode             string
 	TTSMode          string
 	DashScopeAPIKey  string
 	DashScopeRegion  string
@@ -93,7 +103,17 @@ func parseConfig() config {
 	flag.StringVar(&cfg.DemoAuthToken, "demo-token", envOr("DEMO_AUTH_TOKEN", envOr("CAR_SIM_TOKEN", "demo-token")), "Demo Bearer token for /voice/* and /debug/*")
 	flag.StringVar(&cfg.DemoUserID, "demo-user", envOr("DEMO_USER_ID", "demo-user"), "Demo user_id bound to DEMO_AUTH_TOKEN")
 	flag.StringVar(&cfg.DemoVehicleID, "demo-vehicle", envOr("DEMO_VEHICLE_ID", "sim-car"), "Default vehicle_id bound to DEMO_AUTH_TOKEN")
+	flag.StringVar(&cfg.CatalogMode, "catalog", envOr("CATALOG_MODE", "demo"), "Vehicle capability catalog mode: demo|basic|business")
+	flag.StringVar(&cfg.CatalogFile, "catalog-file", strings.TrimSpace(os.Getenv("CATALOG_FILE")), "Optional declarative catalog JSON file overriding -catalog")
+	flag.StringVar(&cfg.DisabledTools, "disabled-tools", strings.TrimSpace(os.Getenv("VEHICLE_DISABLED_TOOLS")), "Comma-separated vehicle tool names disabled on the default vehicle")
 	flag.StringVar(&cfg.PromptFile, "prompt", envOr("PROMPT_FILE", "hermes/prompts/vehicle_system_prompt.md"), "Path to Hermes vehicle system prompt file")
+	flag.StringVar(&cfg.ChannelMode, "channel", envOr("VEHICLE_CHANNEL", "sim"), "Vehicle dispatch channel: sim|business_mcp")
+	flag.StringVar(&cfg.BusinessMCPURL, "business-mcp-url", strings.TrimSpace(os.Getenv("BUSINESS_MCP_URL")), "Downstream business MCP Streamable HTTP endpoint (when -channel=business_mcp)")
+	flag.StringVar(&cfg.BusinessMCPToken, "business-mcp-token", strings.TrimSpace(os.Getenv("BUSINESS_MCP_TOKEN")), "Optional Bearer token for downstream business MCP & HTTP confirm/query endpoints")
+	flag.StringVar(&cfg.BusinessConfirmURL, "business-confirm-url", strings.TrimSpace(os.Getenv("BUSINESS_CONFIRM_URL")), "Optional downstream HTTP confirmation/submission endpoint for two-step vehicle tools")
+	flag.StringVar(&cfg.BusinessQueryURL, "business-query-url", strings.TrimSpace(os.Getenv("BUSINESS_QUERY_URL")), "Optional downstream command status query HTTP endpoint")
+	flag.StringVar(&cfg.BusinessDeviceKey, "business-device-key", strings.TrimSpace(os.Getenv("BUSINESS_DEVICE_KEY")), "Optional trusted vehicle deviceKey injected server-side into downstream business MCP calls")
+	flag.StringVar(&cfg.ReceiptWebhookToken, "receipt-webhook-token", strings.TrimSpace(os.Getenv("VEHICLE_RECEIPT_TOKEN")), "Optional Bearer token protecting POST /vehicle/receipt")
 	flag.StringVar(&cfg.SimMode, "sim-mode", envOr("SIM_MODE", string(executor.SimAutoComplete)), "Simulated vehicle channel mode: auto_complete|accepted_only|retryable_once|rejected")
 	flag.StringVar(&cfg.TTSMode, "tts", envOr("TTS_MODE", "auto"), "Demo TTS backend: auto|say|qwen|tone")
 	flag.StringVar(&cfg.DashScopeAPIKey, "dashscope-key", strings.TrimSpace(os.Getenv("DASHSCOPE_API_KEY")), "Bailian DashScope API key (enables /voice/audio)")
@@ -143,7 +163,9 @@ type demoApp struct {
 	catalog       *catalog.Service
 	turnStore     turns.Store
 	taskStore     tasks.Store
-	channel       *executor.SimulatedChannel
+	channelMode   string
+	channel       executor.VehicleChannel
+	simChannel    *executor.SimulatedChannel
 	worker        *executor.Worker
 	expiryWorker  *tasks.ExpiryWorker
 	events        *EventBus
@@ -180,7 +202,30 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 
 	telemetry := catalog.NewMemoryTelemetry()
 	seedDemoTelemetry(telemetry, cfg.DemoVehicleID, time.Now().UTC())
-	cat := catalog.NewService(telemetry)
+	catalogMode := strings.ToLower(strings.TrimSpace(cfg.CatalogMode))
+	if catalogMode == "" {
+		catalogMode = "demo"
+	}
+	cat, err := catalog.NewServiceForMode(catalogMode, telemetry)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cfg.CatalogFile) != "" {
+		if err := cat.LoadCatalogFile(strings.TrimSpace(cfg.CatalogFile)); err != nil {
+			return nil, fmt.Errorf("load catalog file: %w", err)
+		}
+	}
+	if strings.TrimSpace(cfg.DisabledTools) != "" {
+		profile := cat.Profile(cfg.DemoVehicleID)
+		profile.DisabledTools = make(map[string]bool)
+		for _, item := range strings.Split(cfg.DisabledTools, ",") {
+			if name := strings.TrimSpace(item); name != "" {
+				profile.DisabledTools[name] = true
+			}
+		}
+		cat.SetVehicleProfile(profile)
+	}
+	cfg.CatalogMode = catalogMode
 	validator := tasks.NewCatalogValidator(cat)
 
 	var (
@@ -220,7 +265,7 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 	}
 
 	eventBus := NewEventBus(defaultEventRingCapacity)
-	eventBus.AddSecrets(cfg.HermesAPIKey, cfg.MCPServiceToken, cfg.DemoAuthToken, cfg.DashScopeAPIKey, cfg.MySQLDSN)
+	eventBus.AddSecrets(cfg.HermesAPIKey, cfg.MCPServiceToken, cfg.DemoAuthToken, cfg.DashScopeAPIKey, cfg.MySQLDSN, cfg.BusinessMCPToken, cfg.ReceiptWebhookToken)
 
 	hermesClient, err := runs.New(cfg.HermesURL, cfg.HermesAPIKey, nil)
 	if err != nil {
@@ -241,17 +286,38 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 		OnEvent:        eventBus.HandleTurnEvent,
 	}
 
-	mcpServer := mcp.NewServer(mcp.Config{
-		ServiceToken: cfg.MCPServiceToken,
-		RequireMeta:  true,
-		Turns:        turnStore,
-		Tasks:        taskStore,
-		Catalog:      cat,
-		OnToolCall:   eventBus.HandleMCPToolEvent,
-	})
-
-	channel := executor.NewSimulatedChannel(telemetry)
-	channel.Mode = simMode
+	var (
+		channel     executor.VehicleChannel
+		simChannel  *executor.SimulatedChannel
+		channelMode = strings.ToLower(strings.TrimSpace(cfg.ChannelMode))
+	)
+	if channelMode == "" {
+		channelMode = "sim"
+	}
+	switch channelMode {
+	case "sim":
+		simChannel = executor.NewSimulatedChannel(telemetry)
+		simChannel.Mode = simMode
+		channel = simChannel
+	case "business_mcp":
+		bizCh, chErr := executor.NewBusinessMCPChannel(executor.BusinessMCPConfig{
+			EndpointURL:        cfg.BusinessMCPURL,
+			BearerToken:        cfg.BusinessMCPToken,
+			ConfirmEndpointURL: cfg.BusinessConfirmURL,
+			QueryEndpointURL:   cfg.BusinessQueryURL,
+			DeviceKey:          cfg.BusinessDeviceKey,
+			Catalog:            cat,
+		})
+		if chErr != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("init business MCP channel: %w", chErr)
+		}
+		channel = bizCh
+	default:
+		_ = db.Close()
+		return nil, fmt.Errorf("unsupported VEHICLE_CHANNEL %q (use sim or business_mcp)", cfg.ChannelMode)
+	}
+	cfg.ChannelMode = channelMode
 
 	publishTelemetrySnapshot := func(primaryScope contract.Scope, vehicleID string) {
 		signals, err := telemetry.ReadSignals(context.Background(), vehicleID, demoSignalNames)
@@ -286,6 +352,16 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 			publishTelemetrySnapshot(ev.Scope, ev.Scope.VehicleID)
 		}
 	}
+
+	mcpServer := mcp.NewServer(mcp.Config{
+		ServiceToken:      cfg.MCPServiceToken,
+		RequireMeta:       true,
+		Turns:             turnStore,
+		Tasks:             taskStore,
+		Catalog:           cat,
+		OnToolCall:        eventBus.HandleMCPToolEvent,
+		OnCommandEnqueued: func(string) { worker.Notify() },
+	})
 
 	expiryWorker := &tasks.ExpiryWorker{
 		Store:    taskStore,
@@ -337,7 +413,9 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 		catalog:      cat,
 		turnStore:    turnStore,
 		taskStore:    taskStore,
+		channelMode:  channelMode,
 		channel:      channel,
+		simChannel:   simChannel,
 		worker:       worker,
 		expiryWorker: expiryWorker,
 		events:       eventBus,
@@ -366,9 +444,19 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 			Turns:   turnService,
 			Pending: taskStore,
 			Results: taskStore,
-			TTS:     tts,
-			Logger:  logger,
-			OnEvent: eventBus.HandleGatewayEvent,
+			Commands: gateway.CommandStatusFunc(func(ctx context.Context, commandID string) (contract.Status, error) {
+				cmd, err := taskStore.GetCommand(ctx, commandID)
+				if err != nil {
+					return "", err
+				}
+				return cmd.Status, nil
+			}),
+			AcceptWaitTimeout:     1500 * time.Millisecond,
+			FastResultMergeWindow: 300 * time.Millisecond,
+			ResultPollInterval:    100 * time.Millisecond,
+			TTS:                   tts,
+			Logger:                logger,
+			OnEvent:               eventBus.HandleGatewayEvent,
 		}
 		pubMux.Handle("/voice/audio", app.withSessionAuth(gw))
 	} else {
@@ -379,6 +467,13 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 	if cfg.DebugEndpoints {
 		pubMux.HandleFunc("/debug/state", app.handleDebugState)
 		pubMux.HandleFunc("/debug/receipt", app.handleDebugReceipt)
+	}
+	if channelMode == "business_mcp" || strings.TrimSpace(cfg.ReceiptWebhookToken) != "" {
+		receiptToken := strings.TrimSpace(cfg.ReceiptWebhookToken)
+		if receiptToken == "" {
+			receiptToken = cfg.DemoAuthToken
+		}
+		pubMux.Handle("/vehicle/receipt", executor.BusinessReceiptHandler(worker, receiptToken))
 	}
 	pubMux.HandleFunc("/", app.handleStatic)
 	app.publicHandler = pubMux
@@ -420,16 +515,26 @@ func (a *demoApp) startBackground(ctx context.Context) func() {
 	}
 }
 
+func (a *demoApp) simModeLabel() string {
+	if a.simChannel != nil {
+		return string(a.simChannel.Mode)
+	}
+	return ""
+}
+
 func (a *demoApp) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":        "ok",
-		"storage":       a.storageKind,
-		"hermes_url":    a.cfg.HermesURL,
-		"voice_enabled": a.voiceEnabled,
-		"tts_backend":   a.ttsBackend,
-		"sim_mode":      a.channel.Mode,
-		"demo_vehicle":  a.cfg.DemoVehicleID,
+		"status":          "ok",
+		"storage":         a.storageKind,
+		"catalog_mode":    a.cfg.CatalogMode,
+		"catalog_version": a.catalog.Version,
+		"channel_mode":    a.channelMode,
+		"hermes_url":      a.cfg.HermesURL,
+		"voice_enabled":   a.voiceEnabled,
+		"tts_backend":     a.ttsBackend,
+		"sim_mode":        a.simModeLabel(),
+		"demo_vehicle":    a.cfg.DemoVehicleID,
 	})
 }
 
@@ -527,8 +632,8 @@ func (a *demoApp) handleDebugReceipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	if status == executor.ReceiptCompleted {
-		a.channel.ApplyTelemetry(cmd.VehicleCommand, now)
+	if status == executor.ReceiptCompleted && a.simChannel != nil {
+		a.simChannel.ApplyTelemetry(cmd.VehicleCommand, now)
 	}
 	err = a.worker.HandleReceipt(r.Context(), executor.VehicleReceipt{
 		CommandID:    cmd.CommandID,
@@ -646,7 +751,8 @@ func main() {
 		"hermes_url", cfg.HermesURL,
 		"voice_enabled", app.voiceEnabled,
 		"tts_backend", app.ttsBackend,
-		"sim_mode", app.channel.Mode,
+		"channel_mode", app.channelMode,
+		"sim_mode", app.simModeLabel(),
 		"demo_vehicle", cfg.DemoVehicleID,
 	)
 

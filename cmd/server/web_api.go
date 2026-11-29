@@ -75,13 +75,16 @@ func (a *demoApp) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"storage":       a.storageKind,
-		"hermes_url":    a.cfg.HermesURL,
-		"hermes_ready":  a.probeHermesHealth(r.Context()),
-		"voice_enabled": a.voiceEnabled,
-		"tts_backend":   a.ttsBackend,
-		"sim_mode":      a.channel.Mode,
-		"debug_enabled": a.cfg.DebugEndpoints,
+		"storage":         a.storageKind,
+		"catalog_mode":    a.cfg.CatalogMode,
+		"catalog_version": a.catalog.Version,
+		"channel_mode":    a.channelMode,
+		"hermes_url":      a.cfg.HermesURL,
+		"hermes_ready":    a.probeHermesHealth(r.Context()),
+		"voice_enabled":   a.voiceEnabled,
+		"tts_backend":     a.ttsBackend,
+		"sim_mode":        a.simModeLabel(),
+		"debug_enabled":   a.cfg.DebugEndpoints,
 		"default_vehicle": map[string]any{
 			"vehicle_id":     profile.VehicleID,
 			"model":          profile.Model,

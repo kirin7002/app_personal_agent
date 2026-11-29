@@ -27,6 +27,7 @@ SQLITE_PATH="${SQLITE_PATH:-$REPO_ROOT/data/vehicle-demo.sqlite}"
 DEMO_AUTH_TOKEN="${DEMO_AUTH_TOKEN:-demo-token}"
 SIM_MODE="${SIM_MODE:-auto_complete}"
 TTS_MODE="${TTS_MODE:-auto}"
+CATALOG_MODE="${CATALOG_MODE:-demo}"
 
 VEHICLE_MCP_SERVICE_TOKEN="${VEHICLE_MCP_SERVICE_TOKEN:-demo-mcp-service-token}"
 HERMES_API_KEY="${HERMES_API_KEY:-demo-hermes-api-key}"
@@ -75,6 +76,11 @@ updates:
 memory:
   memory_enabled: false
   user_profile_enabled: false
+
+auxiliary:
+  title_generation:
+    enabled: false
+    model_upgrade_enabled: false
 
 agent:
   max_turns: 8
@@ -147,6 +153,7 @@ VEHICLE_MCP_SERVICE_TOKEN="$VEHICLE_MCP_SERVICE_TOKEN" \
 DEMO_AUTH_TOKEN="$DEMO_AUTH_TOKEN" \
 SIM_MODE="$SIM_MODE" \
 TTS_MODE="$TTS_MODE" \
+CATALOG_MODE="$CATALOG_MODE" \
 "$RUNTIME_DIR/vehicle-server" > "$RUNTIME_DIR/server.log" 2>&1 &
 GO_PID=$!
 

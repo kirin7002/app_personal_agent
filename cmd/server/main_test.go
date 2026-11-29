@@ -755,3 +755,128 @@ func TestSelectDemoTTSPrefersQwenAndEscalatesRepeatHint(t *testing.T) {
 		t.Fatalf("expected local fallback when qwenFactory is nil, got %q err=%v", fallbackBackend, err)
 	}
 }
+
+func TestBasicControlCatalogModeStartupAndDisabledTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := config{
+		SQLitePath:      filepath.Join(t.TempDir(), "basic.sqlite"),
+		HermesURL:       "http://127.0.0.1:8642",
+		HermesAPIKey:    "test-hermes-key",
+		MCPServiceToken: "test-mcp-token",
+		DemoAuthToken:   "test-demo-token",
+		DemoUserID:      "demo-user",
+		DemoVehicleID:   "sim-car",
+		CatalogMode:     "basic",
+		DisabledTools:   "sliding_door_ctrl",
+		PromptFile:      filepath.Join("..", "..", "hermes", "prompts", "vehicle_system_prompt.md"),
+		SimMode:         "accepted_only",
+		TTSMode:         "tone",
+	}
+	app, err := buildApp(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildApp(basic): %v", err)
+	}
+	defer app.Close()
+
+	pubSrv := httptest.NewServer(app.publicHandler)
+	defer pubSrv.Close()
+
+	// /api/capabilities must expose 18 tools (19 basic minus 1 disabled) and never sliding_door_ctrl.
+	req, _ := http.NewRequest(http.MethodGet, pubSrv.URL+"/api/capabilities?session_id=s1&vehicle_id=sim-car", nil)
+	req.Header.Set("Authorization", "Bearer test-demo-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var capData struct {
+		Capabilities []struct {
+			Device         string `json:"device"`
+			Tool           string `json:"tool"`
+			DownstreamTool string `json:"downstream_tool"`
+		} `json:"capabilities"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&capData); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || len(capData.Capabilities) != 18 {
+		t.Fatalf("expected 18 basic capabilities (19 minus sliding_door_ctrl), status=%d got %d", resp.StatusCode, len(capData.Capabilities))
+	}
+	for _, c := range capData.Capabilities {
+		if c.Tool == "sliding_door_ctrl" {
+			t.Fatal("disabled tool sliding_door_ctrl was exposed")
+		}
+		if c.Tool != c.DownstreamTool {
+			t.Fatalf("expected business tool name alignment, got tool=%q downstream=%q", c.Tool, c.DownstreamTool)
+		}
+	}
+
+	// /healthz reports catalog_mode=basic.
+	hResp, err := http.Get(pubSrv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hResp.Body.Close()
+	var health map[string]any
+	if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	if health["catalog_mode"] != "basic" {
+		t.Fatalf("expected catalog_mode=basic in /healthz, got %+v", health)
+	}
+}
+
+func TestBusinessMCPChannelStartupAndReceiptWebhook(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := config{
+		SQLitePath:          filepath.Join(t.TempDir(), "biz.sqlite"),
+		HermesURL:           "http://127.0.0.1:8642",
+		HermesAPIKey:        "test-hermes-key",
+		MCPServiceToken:     "test-mcp-token",
+		DemoAuthToken:       "test-demo-token",
+		DemoUserID:          "demo-user",
+		DemoVehicleID:       "sim-car",
+		CatalogMode:         "basic",
+		ChannelMode:         "business_mcp",
+		BusinessMCPURL:      "http://127.0.0.1:19999/mcp",
+		BusinessMCPToken:    "biz-secret",
+		ReceiptWebhookToken: "receipt-secret",
+		PromptFile:          filepath.Join("..", "..", "hermes", "prompts", "vehicle_system_prompt.md"),
+		TTSMode:             "tone",
+	}
+	app, err := buildApp(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildApp(business_mcp): %v", err)
+	}
+	defer app.Close()
+
+	pubSrv := httptest.NewServer(app.publicHandler)
+	defer pubSrv.Close()
+
+	hResp, err := http.Get(pubSrv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hResp.Body.Close()
+	var health map[string]any
+	if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	if health["channel_mode"] != "business_mcp" {
+		t.Fatalf("expected channel_mode=business_mcp, got %+v", health)
+	}
+
+	// Unauthenticated POST /vehicle/receipt must be rejected with 401.
+	rResp, err := http.Post(pubSrv.URL+"/vehicle/receipt", "application/json", strings.NewReader(`{"command_id":"C1","status":"completed"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rResp.Body.Close()
+	if rResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /vehicle/receipt, got %d", rResp.StatusCode)
+	}
+}

@@ -88,7 +88,11 @@ func (c *connection) run() {
 		return
 	}
 	c.refreshResults(true)
-	tick := time.NewTicker(400 * time.Millisecond)
+	pollInterval := c.gateway.ResultPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 400 * time.Millisecond
+	}
+	tick := time.NewTicker(pollInterval)
 	defer tick.Stop()
 	for {
 		select {
@@ -335,8 +339,98 @@ func (c *connection) vehicle(j *job, final contract.FinalTranscript) {
 		"run_id", reply.RunID, "task_id", reply.TaskID, "command_id", reply.CommandID)
 	if err != nil && j.ctx.Err() == nil {
 		reply = contract.SpeechReply{VoiceTurnID: turn.VoiceTurnID, RequestID: turn.RequestID, Text: "这次未能处理，请再说一次。"}
+	} else if err == nil && reply.CommandID != "" && (reply.Status == contract.PendingDispatch || reply.Status == contract.Executing) {
+		c.awaitAcceptanceOrFastResult(j.ctx, &reply)
 	}
 	c.emit(j, jobEvent{reply: &reply})
+}
+
+// awaitAcceptanceOrFastResult implements VC05 feedback coordination:
+//   - Wait for downstream confirmation ("executing") before authoring "指令已下发。".
+//   - If a trusted terminal result arrives immediately or within FastResultMergeWindow,
+//     clear reply.Text so the connection merges into a single terminal result playback.
+func (c *connection) awaitAcceptanceOrFastResult(ctx context.Context, reply *contract.SpeechReply) {
+	if c.gateway.Commands == nil && c.gateway.FastResultMergeWindow <= 0 {
+		return
+	}
+	acceptTimeout := c.gateway.AcceptWaitTimeout
+	if acceptTimeout <= 0 && c.gateway.Commands != nil {
+		acceptTimeout = 1500 * time.Millisecond
+	}
+	mergeWindow := c.gateway.FastResultMergeWindow
+
+	start := time.Now()
+	var acceptedAt time.Time
+	if reply.Status == contract.Executing {
+		acceptedAt = start
+	}
+
+	checkResult := func() (contract.Status, bool) {
+		qCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		results, err := c.gateway.Results.ListVehicleResults(qCtx, c.scope, time.Now().UTC().Add(-contract.ResultRetention))
+		if err != nil {
+			return "", false
+		}
+		for _, res := range results {
+			if res.Scope == c.scope && res.CommandID == reply.CommandID && res.Status.IsVehicleResult() {
+				return res.Status, true
+			}
+		}
+		return "", false
+	}
+
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if status, done := checkResult(); done {
+			reply.Status = status
+			reply.Text = ""
+			return
+		}
+		if c.gateway.Commands != nil && acceptedAt.IsZero() {
+			qCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			status, err := c.gateway.Commands.ReadCommandStatus(qCtx, reply.CommandID)
+			cancel()
+			if err == nil {
+				if status.IsVehicleResult() {
+					if resStatus, done := checkResult(); done {
+						reply.Status = resStatus
+						reply.Text = ""
+						return
+					}
+				} else if status == contract.Executing {
+					acceptedAt = time.Now()
+					reply.Status = contract.Executing
+					reply.Text = "指令已下发。"
+				}
+			}
+		}
+
+		now := time.Now()
+		if !acceptedAt.IsZero() {
+			if mergeWindow <= 0 || now.Sub(acceptedAt) >= mergeWindow {
+				reply.Status = contract.Executing
+				reply.Text = "指令已下发。"
+				return
+			}
+		} else {
+			waitCap := acceptTimeout
+			if waitCap <= 0 {
+				waitCap = mergeWindow
+			}
+			if waitCap <= 0 || now.Sub(start) >= waitCap {
+				return
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (c *connection) native(j *job, media contract.S2SSession, itemID string) {
@@ -638,8 +732,53 @@ func (c *connection) refreshResults(play bool) []contract.VehicleResultEvent {
 func vehicleResultText(result contract.VehicleResultEvent) string {
 	switch result.Status {
 	case contract.Completed:
-		if result.Device == "window" && result.Tool == "close" {
-			return "车窗已关闭。"
+		switch result.Tool {
+		case "close":
+			if result.Device == "window" {
+				return "车窗已关闭。"
+			}
+		case "open":
+			if result.Device == "window" {
+				return "车窗已打开。"
+			}
+		case "set_climate", "set_temperature", "ac_ctrl":
+			return "空调已调整完成。"
+		case "car_window_ctrl":
+			return "车窗已调整完成。"
+		case "seat_heat_ctrl":
+			return "座椅加热已设置完成。"
+		case "seat_vent_ctrl":
+			return "座椅通风已设置完成。"
+		case "row23_mode_ctrl":
+			return "后排座椅模式已调整完成。"
+		case "car_lock_ctrl":
+			return "车锁已操作完成。"
+		case "sliding_door_ctrl":
+			return "侧滑门已操作完成。"
+		case "front_trunk_ctrl":
+			return "前备箱已操作完成。"
+		case "trunk_ctrl":
+			return "后备箱已操作完成。"
+		case "sunroof_ctrl":
+			return "天窗已调整完成。"
+		case "sunshade_ctrl":
+			return "遮阳帘已调整完成。"
+		case "steer_wheel_heat_ctrl":
+			return "方向盘加热已设置完成。"
+		case "mirror_heat_ctrl":
+			return "后视镜加热已设置完成。"
+		case "bat_heat_ctrl":
+			return "电池加热已设置完成。"
+		case "charge_start_stop_ctrl":
+			return "充电状态已切换完成。"
+		case "charger_unlock_ctrl":
+			return "充电枪已解锁。"
+		case "healthy_charge_ctrl":
+			return "健康充电设置已完成。"
+		case "horn_honk_ctrl":
+			return "鸣笛寻车已执行完成。"
+		case "navi_ctrl":
+			return "导航已下发到车机。"
 		}
 		return "车辆已确认执行完成。"
 	case contract.Failed:

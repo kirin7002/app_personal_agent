@@ -43,15 +43,42 @@ type GatewayEvent struct {
 	ErrorMessage    string
 }
 
+// CommandStatusReader optionally inspects live outbox command status so the gateway
+// can author accepted feedback ("指令已下发。") only after downstream confirmation
+// and merge fast-arriving terminal results into a single playback (VC05).
+type CommandStatusReader interface {
+	ReadCommandStatus(ctx context.Context, commandID string) (contract.Status, error)
+}
+
+// CommandStatusFunc adapts a plain function to CommandStatusReader.
+type CommandStatusFunc func(ctx context.Context, commandID string) (contract.Status, error)
+
+func (f CommandStatusFunc) ReadCommandStatus(ctx context.Context, commandID string) (contract.Status, error) {
+	return f(ctx, commandID)
+}
+
 type Gateway struct {
-	Auth    contract.Authenticator
-	Media   contract.S2SFactory
-	Turns   contract.TurnHandler
-	Pending contract.PendingReader
-	Results contract.ResultReader
-	TTS     contract.SpeechSynthesizer
-	Logger  *slog.Logger
-	OnEvent func(GatewayEvent)
+	Auth     contract.Authenticator
+	Media    contract.S2SFactory
+	Turns    contract.TurnHandler
+	Pending  contract.PendingReader
+	Results  contract.ResultReader
+	Commands CommandStatusReader
+	TTS      contract.SpeechSynthesizer
+	Logger   *slog.Logger
+	OnEvent  func(GatewayEvent)
+
+	// AcceptWaitTimeout bounds how long the gateway waits for downstream acceptance
+	// ("executing") or a terminal result after a command is registered. Defaults to
+	// 1500ms when Commands is configured, and 0 (disabled) when Commands is nil.
+	AcceptWaitTimeout time.Duration
+	// FastResultMergeWindow is the short coalesce window after downstream confirms
+	// acceptance ("executing") to merge a fast-arriving terminal result into one
+	// result playback instead of playing both accepted and result announcements.
+	FastResultMergeWindow time.Duration
+	// ResultPollInterval overrides the connection's periodic result check interval
+	// (defaults to 400ms).
+	ResultPollInterval time.Duration
 
 	mu             sync.Mutex
 	sessions       map[contract.Scope]*sessionState
