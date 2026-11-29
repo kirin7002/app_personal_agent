@@ -35,6 +35,11 @@ memory:
   memory_enabled: false
   user_profile_enabled: false
 
+auxiliary:
+  title_generation:
+    enabled: false
+    model_upgrade_enabled: false
+
 agent:
   max_turns: 8
 

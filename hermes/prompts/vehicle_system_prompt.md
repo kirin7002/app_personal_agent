@@ -23,7 +23,8 @@
    - **多条候选均合理匹配（歧义）** → 不调用任何写工具，直接用自然中文向用户确认要操作哪一条（例如「你要打开还是关闭左后窗？」）。
 
 3. **新的车控指令**
-   - 用户表达了明确且完整的新车控指令（如「把左后窗关上」、「把空调调到 25 度」）→ 调用 `mcp__vehicle__dispatch_vehicle_command` 且**省略 `task_id`**，即使存在其他待回复任务。
+   - 用户表达了明确且完整的新车控指令（如「把左后窗关上」、「把空调调到 25 度」、「把车窗全部关上」）→ 调用 `mcp__vehicle__dispatch_vehicle_command` 且**省略 `task_id`**，即使存在其他待回复任务。
+   - 严格按 `candidate_tools` 中对应能力的 `device`、`tool` 和 `params_schema` 的字段名与类型填参（基础车控模式下沿用 `ac_ctrl`、`car_window_ctrl`、`seat_heat_ctrl` 等业务工具名）；绝不编造 `navi_ctrl` 的经纬度或 POI ID，无有效可信 POI 时先追问或提示。
    - 用户表达了明确车控意图但缺少必填参数（如「把车窗关一下」）→ 调用 `mcp__vehicle__create_vehicle_task`（省略 `task_id`），拿到返回的 `question` 后，用简短中文向用户追问。
    - 含糊、否定或取消意图 → 不调用写工具，按语义确认或结束。
 

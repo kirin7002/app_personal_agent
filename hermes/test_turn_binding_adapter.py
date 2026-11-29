@@ -14,6 +14,7 @@ class TurnBindingAdapterTests(unittest.IsolatedAsyncioTestCase):
         with adapter._LOCK:
             adapter._RUN_METADATA.clear()
             adapter._ADMISSION_METADATA.clear()
+            adapter._SHORT_CIRCUIT_BY_HANDLE.clear()
 
     async def test_concurrent_httpx_hook_isolation_and_strip(self) -> None:
         async def run_one(handle: str, session_id: str, delay: float) -> tuple[str | None, str | None]:
@@ -83,6 +84,161 @@ class TurnBindingAdapterTests(unittest.IsolatedAsyncioTestCase):
                 adapter.META_HERMES_SESSION_KEY: "S1",
             },
         )
+
+    def test_short_circuit_extraction_verifies_trusted_server_tool_and_payload(self) -> None:
+        meta = adapter.TurnMetadata(turn_handle="TH-SC-1", hermes_session_id="S-SC-1")
+        valid_result = SimpleNamespace(
+            is_error=False,
+            meta={adapter.META_SHORT_CIRCUIT_KEY: True},
+            structured_content={
+                "status": "pending_dispatch",
+                "task_id": "T101",
+                "command_id": "C88",
+            },
+        )
+        payload = adapter.extract_short_circuit_payload(
+            meta, "vehicle", "dispatch_vehicle_command", valid_result
+        )
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        self.assertEqual(payload.task_id, "T101")
+        self.assertEqual(payload.command_id, "C88")
+        self.assertTrue(payload.matches(meta))
+
+        # Untrusted MCP server name MUST NOT arm short-circuit.
+        self.assertIsNone(
+            adapter.extract_short_circuit_payload(
+                meta, "other_server", "dispatch_vehicle_command", valid_result
+            )
+        )
+        # Non-dispatch tools MUST NOT arm short-circuit even if _meta is set.
+        self.assertIsNone(
+            adapter.extract_short_circuit_payload(
+                meta, "vehicle", "create_vehicle_task", valid_result
+            )
+        )
+        # is_error=True MUST NOT arm short-circuit even if _meta is set.
+        err_result = SimpleNamespace(
+            is_error=True,
+            meta={adapter.META_SHORT_CIRCUIT_KEY: True},
+            structured_content={"status": "pending_dispatch", "task_id": "T1", "command_id": "C1"},
+        )
+        self.assertIsNone(
+            adapter.extract_short_circuit_payload(
+                meta, "vehicle", "dispatch_vehicle_command", err_result
+            )
+        )
+        # Truthy string "true" instead of boolean True MUST NOT arm short-circuit.
+        bad_meta_result = SimpleNamespace(
+            is_error=False,
+            meta={adapter.META_SHORT_CIRCUIT_KEY: "true"},
+            structured_content={"status": "pending_dispatch", "task_id": "T1", "command_id": "C1"},
+        )
+        self.assertIsNone(
+            adapter.extract_short_circuit_payload(
+                meta, "vehicle", "dispatch_vehicle_command", bad_meta_result
+            )
+        )
+        # Non-pending_dispatch status or missing command_id MUST NOT arm short-circuit.
+        bad_status_result = SimpleNamespace(
+            is_error=False,
+            meta={adapter.META_SHORT_CIRCUIT_KEY: True},
+            structured_content={"status": "pending_reply", "task_id": "T1", "command_id": ""},
+        )
+        self.assertIsNone(
+            adapter.extract_short_circuit_payload(
+                meta, "vehicle", "dispatch_vehicle_command", bad_status_result
+            )
+        )
+
+    def test_short_circuit_verdict_single_tool_isolation_and_guards(self) -> None:
+        meta_a = adapter.TurnMetadata(turn_handle="TH-RUN-A", hermes_session_id="S-A")
+        meta_b = adapter.TurnMetadata(turn_handle="TH-RUN-B", hermes_session_id="S-B")
+
+        def make_tc(name: str) -> SimpleNamespace:
+            return SimpleNamespace(function=SimpleNamespace(name=name))
+
+        def make_verdict(tool_content: str = '{"status":"pending_dispatch","task_id":"T1","command_id":"C1"}') -> SimpleNamespace:
+            return SimpleNamespace(
+                action="continue",
+                failed=False,
+                final_response=None,
+                _turn_exit_reason="",
+                messages=[{"role": "tool", "content": tool_content}],
+            )
+
+        payload_a = adapter.ShortCircuitPayload(
+            turn_handle="TH-RUN-A",
+            hermes_session_id="S-A",
+            server_name="vehicle",
+            tool_name="dispatch_vehicle_command",
+            task_id="T101",
+            command_id="C88",
+            status="pending_dispatch",
+        )
+        adapter.record_short_circuit(payload_a)
+
+        # Concurrent Run B MUST NOT consume or be affected by Run A's short-circuit marker!
+        verdict_b = make_verdict()
+        applied_b = adapter.maybe_apply_short_circuit_verdict(
+            verdict_b,
+            SimpleNamespace(tool_calls=[make_tc("mcp__vehicle__dispatch_vehicle_command")]),
+            meta_b,
+        )
+        self.assertFalse(applied_b)
+        self.assertEqual(verdict_b.action, "continue")
+
+        # Run A consumes its own marker cleanly and breaks the loop with normal exit reason.
+        verdict_a = make_verdict()
+        applied_a = adapter.maybe_apply_short_circuit_verdict(
+            verdict_a,
+            SimpleNamespace(tool_calls=[make_tc("mcp__vehicle__dispatch_vehicle_command")]),
+            meta_a,
+        )
+        self.assertTrue(applied_a)
+        self.assertEqual(verdict_a.action, "break")
+        self.assertFalse(verdict_a.failed)
+        self.assertEqual(verdict_a.final_response, adapter.SHORT_CIRCUIT_FINAL_RESPONSE)
+        self.assertEqual(verdict_a._turn_exit_reason, adapter.SHORT_CIRCUIT_EXIT_REASON)
+
+        # Consuming a second time on Run A returns False (strictly single-use).
+        verdict_a2 = make_verdict()
+        self.assertFalse(
+            adapter.maybe_apply_short_circuit_verdict(
+                verdict_a2,
+                SimpleNamespace(tool_calls=[make_tc("mcp__vehicle__dispatch_vehicle_command")]),
+                meta_a,
+            )
+        )
+
+        # Multi-tool round MUST NOT short-circuit even if marker was recorded.
+        adapter.record_short_circuit(payload_a)
+        verdict_multi = make_verdict()
+        self.assertFalse(
+            adapter.maybe_apply_short_circuit_verdict(
+                verdict_multi,
+                SimpleNamespace(
+                    tool_calls=[
+                        make_tc("mcp__vehicle__dispatch_vehicle_command"),
+                        make_tc("mcp__vehicle__get_vehicle_status"),
+                    ]
+                ),
+                meta_a,
+            )
+        )
+        self.assertEqual(verdict_multi.action, "continue")
+
+        # Error tool message content MUST NOT short-circuit.
+        adapter.record_short_circuit(payload_a)
+        verdict_err = make_verdict('{"error": "tool timeout"}')
+        self.assertFalse(
+            adapter.maybe_apply_short_circuit_verdict(
+                verdict_err,
+                SimpleNamespace(tool_calls=[make_tc("mcp__vehicle__dispatch_vehicle_command")]),
+                meta_a,
+            )
+        )
+        self.assertEqual(verdict_err.action, "continue")
 
 
 if __name__ == "__main__":

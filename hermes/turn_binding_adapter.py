@@ -47,6 +47,12 @@ HERMES_SESSION_HEADER = "X-Vehicle-Hermes-Session-ID"
 
 META_TURN_HANDLE_KEY = "vehicle.turn_handle"
 META_HERMES_SESSION_KEY = "vehicle.hermes_session_id"
+META_SHORT_CIRCUIT_KEY = "vehicle.short_circuit"
+
+TRUSTED_VEHICLE_SERVERS = frozenset({"vehicle"})
+SHORT_CIRCUIT_TOOLS = frozenset({"dispatch_vehicle_command"})
+SHORT_CIRCUIT_FINAL_RESPONSE = "正在处理车辆指令。"
+SHORT_CIRCUIT_EXIT_REASON = "text_response(vehicle_short_circuit)"
 
 TARGET_HERMES_COMMIT = "72c88037"
 
@@ -68,6 +74,27 @@ class TurnMetadata:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ShortCircuitPayload:
+    """Verified short-circuit signal recorded from a trusted Go MCP CallToolResult."""
+
+    turn_handle: str
+    hermes_session_id: str
+    server_name: str
+    tool_name: str
+    task_id: str
+    command_id: str
+    status: str
+
+    def matches(self, meta: Optional[TurnMetadata]) -> bool:
+        return (
+            meta is not None
+            and meta.valid()
+            and self.turn_handle == meta.turn_handle
+            and self.hermes_session_id == meta.hermes_session_id
+        )
+
+
 # Inbound HTTP request -> _handle_runs -> _admit_run_to_authority / _execute_run.
 _INBOUND_TURN_META: contextvars.ContextVar[Optional[TurnMetadata]] = contextvars.ContextVar(
     "vehicle_inbound_turn_meta", default=None
@@ -86,6 +113,7 @@ _MCP_OUTBOUND_TURN_META: contextvars.ContextVar[Optional[TurnMetadata]] = contex
 _LOCK = threading.RLock()
 _RUN_METADATA: dict[str, TurnMetadata] = {}
 _ADMISSION_METADATA: dict[str, TurnMetadata] = {}
+_SHORT_CIRCUIT_BY_HANDLE: dict[str, ShortCircuitPayload] = {}
 _INSTALLED = False
 
 
@@ -117,10 +145,178 @@ def bind_admission_metadata(run_id: str, admission_id: str) -> None:
 def release_run_metadata(run_id: str, *, admission_id: Optional[str] = None) -> None:
     """Remove run metadata once execution finishes to avoid retaining stale handles."""
     with _LOCK:
-        if run_id:
-            _RUN_METADATA.pop(run_id, None)
+        removed_meta = _RUN_METADATA.pop(run_id, None) if run_id else None
         if admission_id:
-            _ADMISSION_METADATA.pop(admission_id, None)
+            adm_meta = _ADMISSION_METADATA.pop(admission_id, None)
+            if removed_meta is None:
+                removed_meta = adm_meta
+        if removed_meta is not None:
+            _SHORT_CIRCUIT_BY_HANDLE.pop(removed_meta.turn_handle, None)
+
+
+def _read_result_field(obj: Any, *names: str) -> Any:
+    if isinstance(obj, dict):
+        for name in names:
+            if name in obj:
+                return obj[name]
+        return None
+    for name in names:
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    return None
+
+
+def extract_short_circuit_payload(
+    meta: Optional[TurnMetadata],
+    server_name: str,
+    tool_name: str,
+    result: Any,
+) -> Optional[ShortCircuitPayload]:
+    """Verify a raw MCP CallToolResult against trusted server, tool, turn, and schema rules.
+
+    Only returns a ShortCircuitPayload when ALL conditions hold:
+      1. Active trusted TurnMetadata is valid.
+      2. Call went to a trusted vehicle MCP server and dispatch_vehicle_command.
+      3. CallToolResult.is_error is strictly False.
+      4. CallToolResult._meta['vehicle.short_circuit'] is strictly True.
+      5. structuredContent has status == 'pending_dispatch' and non-empty task_id & command_id.
+    """
+    if meta is None or not meta.valid():
+        return None
+    srv = (server_name or "").strip()
+    tool = (tool_name or "").strip()
+    if srv not in TRUSTED_VEHICLE_SERVERS or tool not in SHORT_CIRCUIT_TOOLS:
+        return None
+    if result is None:
+        return None
+
+    is_error = _read_result_field(result, "is_error", "isError")
+    if is_error is True:
+        return None
+
+    res_meta = _read_result_field(result, "meta", "_meta")
+    if not isinstance(res_meta, dict) or res_meta.get(META_SHORT_CIRCUIT_KEY) is not True:
+        return None
+
+    structured = _read_result_field(result, "structured_content", "structuredContent")
+    if not isinstance(structured, dict):
+        return None
+    status = str(structured.get("status") or "").strip()
+    task_id = str(structured.get("task_id") or "").strip()
+    command_id = str(structured.get("command_id") or "").strip()
+    if status != "pending_dispatch" or not task_id or not command_id:
+        return None
+
+    return ShortCircuitPayload(
+        turn_handle=meta.turn_handle,
+        hermes_session_id=meta.hermes_session_id,
+        server_name=srv,
+        tool_name=tool,
+        task_id=task_id,
+        command_id=command_id,
+        status=status,
+    )
+
+
+def record_short_circuit(payload: ShortCircuitPayload) -> None:
+    with _LOCK:
+        _SHORT_CIRCUIT_BY_HANDLE[payload.turn_handle] = payload
+
+
+def clear_short_circuit(turn_handle: str) -> None:
+    if not turn_handle:
+        return
+    with _LOCK:
+        _SHORT_CIRCUIT_BY_HANDLE.pop(turn_handle, None)
+
+
+def consume_short_circuit(turn_handle: str) -> Optional[ShortCircuitPayload]:
+    if not turn_handle:
+        return None
+    with _LOCK:
+        return _SHORT_CIRCUIT_BY_HANDLE.pop(turn_handle, None)
+
+
+def _extract_tool_call_name(tc: Any) -> str:
+    if isinstance(tc, dict):
+        fn = tc.get("function")
+        if isinstance(fn, dict):
+            return str(fn.get("name") or "").strip()
+        return str(tc.get("name") or "").strip()
+    fn = getattr(tc, "function", None)
+    if fn is not None:
+        return str(getattr(fn, "name", "") or "").strip()
+    return str(getattr(tc, "name", "") or "").strip()
+
+
+def _matches_registered_mcp_tool(called_name: str, server_name: str, tool_name: str) -> bool:
+    return called_name in {
+        f"mcp__{server_name}__{tool_name}",
+        f"mcp_{server_name}_{tool_name}",
+    }
+
+
+def _last_tool_message_has_error(messages: Any) -> bool:
+    if not isinstance(messages, list):
+        return False
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "tool":
+            content = msg.get("content")
+            if isinstance(content, str):
+                stripped = content.strip()
+                if '"isError": true' in stripped or '"isError":true' in stripped:
+                    return True
+                if stripped.startswith("{"):
+                    try:
+                        import json
+
+                        parsed = json.loads(stripped)
+                        if isinstance(parsed, dict):
+                            if parsed.get("isError") is True or parsed.get("error"):
+                                return True
+                    except Exception:
+                        pass
+            return False
+    return False
+
+
+def maybe_apply_short_circuit_verdict(
+    verdict: Any,
+    assistant_message: Any,
+    meta: Optional[TurnMetadata],
+) -> bool:
+    """Finish a single-inference vehicle dispatch round cleanly after tool results are recorded.
+
+    Always consumes any pending short-circuit marker for this turn_handle so stale markers
+    can never bleed into later rounds or other concurrent runs.
+    """
+    if meta is None or not meta.valid():
+        return False
+    payload = consume_short_circuit(meta.turn_handle)
+    if payload is None or not payload.matches(meta):
+        return False
+    if getattr(verdict, "action", None) != "continue" or getattr(verdict, "failed", False):
+        return False
+
+    tool_calls = getattr(assistant_message, "tool_calls", None) or []
+    if len(tool_calls) != 1:
+        return False
+    called_name = _extract_tool_call_name(tool_calls[0])
+    if not _matches_registered_mcp_tool(called_name, payload.server_name, payload.tool_name):
+        return False
+    if _last_tool_message_has_error(getattr(verdict, "messages", None)):
+        return False
+
+    verdict.action = "break"
+    verdict.failed = False
+    verdict.final_response = SHORT_CIRCUIT_FINAL_RESPONSE
+    verdict._turn_exit_reason = SHORT_CIRCUIT_EXIT_REASON
+    logger.info(
+        "Short-circuited Hermes run after trusted vehicle dispatch (task_id=%s command_id=%s)",
+        payload.task_id,
+        payload.command_id,
+    )
+    return True
 
 
 def lookup_turn_metadata(
@@ -318,9 +514,19 @@ def _patch_mcp_handlers() -> None:
         # Temporarily bind per-call under server._rpc_lock (already held by caller).
         server.session.call_tool = call_tool_with_meta
         try:
-            return await orig_call_tool_racing(server, server_name, tool_name, args, progress_callback)
+            result = await orig_call_tool_racing(server, server_name, tool_name, args, progress_callback)
+        except Exception:
+            clear_short_circuit(meta.turn_handle)
+            raise
         finally:
             server.session.call_tool = orig_session_call
+
+        payload = extract_short_circuit_payload(meta, server_name, tool_name, result)
+        if payload is not None:
+            record_short_circuit(payload)
+        else:
+            clear_short_circuit(meta.turn_handle)
+        return result
 
     @functools.wraps(orig_make_tool_handler)
     def wrapped_make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *, native_images: bool = False):
@@ -412,8 +618,39 @@ def _patch_mcp_http_transport() -> None:
     transport_mod._vehicle_turn_binding_patched = True
 
 
+def _patch_turn_tool_round() -> None:
+    """Short-circuit the conversation loop cleanly after a verified vehicle dispatch round."""
+    from agent import conversation_loop as loop_mod
+    from agent import turn_tool_round as round_mod
+
+    if getattr(round_mod, "_vehicle_short_circuit_patched", False):
+        return
+
+    orig_run_tool_round = round_mod.run_tool_round
+
+    @functools.wraps(orig_run_tool_round)
+    def wrapped_run_tool_round(agent, **kwargs):
+        meta = lookup_turn_metadata()
+        if meta is not None and meta.valid():
+            clear_short_circuit(meta.turn_handle)
+        verdict = orig_run_tool_round(agent, **kwargs)
+        maybe_apply_short_circuit_verdict(
+            verdict,
+            kwargs.get("assistant_message"),
+            meta,
+        )
+        return verdict
+
+    round_mod.run_tool_round = wrapped_run_tool_round
+    loop_mod.run_tool_round = wrapped_run_tool_round
+    phase_params = getattr(loop_mod, "_PHASE_PARAMS", None)
+    if isinstance(phase_params, dict):
+        phase_params.pop(orig_run_tool_round, None)
+    round_mod._vehicle_short_circuit_patched = True
+
+
 def install() -> bool:
-    """Install all Hermes turn-binding hooks idempotently."""
+    """Install all Hermes turn-binding and short-circuit hooks idempotently."""
     global _INSTALLED
     with _LOCK:
         if _INSTALLED:
@@ -423,6 +660,7 @@ def install() -> bool:
         _patch_mcp_loop()
         _patch_mcp_handlers()
         _patch_mcp_http_transport()
+        _patch_turn_tool_round()
         _INSTALLED = True
-        logger.info("Installed vehicle trusted turn-binding adapter for Hermes %s", TARGET_HERMES_COMMIT)
+        logger.info("Installed vehicle trusted turn-binding & short-circuit adapter for Hermes %s", TARGET_HERMES_COMMIT)
         return True
