@@ -109,6 +109,9 @@ _ACTIVE_TURN_META: contextvars.ContextVar[Optional[TurnMetadata]] = contextvars.
     "vehicle_active_turn_meta", default=None
 )
 
+# The run stays bound to a vehicle even while a call targets a third-party MCP.
+_MCP_TARGET: contextvars.ContextVar[str] = contextvars.ContextVar("vehicle_mcp_target", default="")
+
 # Outbound MCP call task-local ContextVar on the background mcp-event-loop.
 _MCP_OUTBOUND_TURN_META: contextvars.ContextVar[Optional[TurnMetadata]] = contextvars.ContextVar(
     "vehicle_mcp_outbound_turn_meta", default=None
@@ -378,10 +381,14 @@ def extract_turn_metadata_from_headers(
     return meta if meta.valid() else None
 
 
-async def _httpx_inject_turn_headers(request: Any) -> None:
+def _url_origin(url: Any) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port or {"http": 80, "https": 443}.get(url.scheme)
+
+
+async def _httpx_inject_turn_headers(request: Any, *, origin: tuple[str, str, int | None] | None = None) -> None:
     """httpx async request hook: attach current task's trusted headers or strip stale ones."""
     meta = _MCP_OUTBOUND_TURN_META.get()
-    if meta is not None and meta.valid():
+    if meta is not None and meta.valid() and (origin is None or _url_origin(request.url) == origin):
         request.headers[TURN_HANDLE_HEADER] = meta.turn_handle
         request.headers[HERMES_SESSION_HEADER] = meta.hermes_session_id
     else:
@@ -512,7 +519,7 @@ def _patch_mcp_handlers() -> None:
     @functools.wraps(orig_call_tool_racing)
     async def wrapped_call_tool_racing(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
         meta = _MCP_OUTBOUND_TURN_META.get()
-        if meta is None or not meta.valid():
+        if server_name not in TRUSTED_VEHICLE_SERVERS or meta is None or not meta.valid():
             return await orig_call_tool_racing(server, server_name, tool_name, args, progress_callback)
 
         orig_session_call = server.session.call_tool
@@ -553,12 +560,14 @@ def _patch_mcp_handlers() -> None:
         @functools.wraps(inner)
         def wrapped_handler(args: dict, **kwargs):
             # Capture on the agent thread before _run_on_mcp_loop jumps to mcp-event-loop.
-            meta = lookup_turn_metadata()
+            target = _MCP_TARGET.set(server_name)
+            meta = lookup_turn_metadata() if server_name in TRUSTED_VEHICLE_SERVERS else None
             token = _ACTIVE_TURN_META.set(meta)
             try:
                 return inner(args, **kwargs)
             finally:
                 _ACTIVE_TURN_META.reset(token)
+                _MCP_TARGET.reset(target)
 
         return wrapped_handler
 
@@ -578,7 +587,7 @@ def _patch_mcp_loop() -> None:
 
     @functools.wraps(orig_run_on_mcp_loop)
     def wrapped_run_on_mcp_loop(coro_or_factory, timeout: float = 30):
-        meta = lookup_turn_metadata()
+        meta = lookup_turn_metadata() if _MCP_TARGET.get() in TRUSTED_VEHICLE_SERVERS else None
 
         def _wrapped_factory():
             coro = coro_or_factory() if callable(coro_or_factory) else coro_or_factory
@@ -609,6 +618,7 @@ def _patch_mcp_http_transport() -> None:
 
     @functools.wraps(orig_make_stripper)
     def wrapped_make_stripper(httpx_mod, initial_url, *, strict: bool, configured_header_names: set):
+        origin = _url_origin(httpx_mod.URL(initial_url))
         # Also protect trusted turn headers from ever leaking on cross-origin redirects.
         protected = set(configured_header_names or ()) | {
             TURN_HANDLE_HEADER.lower(),
@@ -621,11 +631,13 @@ def _patch_mcp_http_transport() -> None:
             configured_header_names=protected,
         )
 
+        async def inject_same_origin(request):
+            await _httpx_inject_turn_headers(request, origin=origin)
+
         def build_client_with_turn_hook(**client_kwargs):
             hooks = dict(client_kwargs.get("event_hooks") or {})
             req_hooks = list(hooks.get("request") or [])
-            if _httpx_inject_turn_headers not in req_hooks:
-                req_hooks.append(_httpx_inject_turn_headers)
+            req_hooks.append(inject_same_origin)
             hooks["request"] = req_hooks
             client_kwargs["event_hooks"] = hooks
             return build_client(**client_kwargs)

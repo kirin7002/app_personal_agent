@@ -91,10 +91,14 @@ tools:
 
 toolsets:
   - mcp-vehicle
+  - mcp-web_search
+  - mcp-weather
 
 platform_toolsets:
   api_server:
     - mcp-vehicle
+    - mcp-web_search
+    - mcp-weather
 
 mcp_servers:
   vehicle:
@@ -115,6 +119,30 @@ mcp_servers:
       - get_vehicle_status
       - search_vehicle_manual
       - search_vehicle_capabilities
+  web_search:
+    url: https://dashscope.aliyuncs.com/api/v1/mcps/WebSearch/sse
+    transport: sse
+    headers:
+      Authorization: "Bearer \${DASHSCOPE_API_KEY}"
+    timeout: 15
+    connect_timeout: 8
+    trust: full
+    sampling:
+      enabled: false
+    include_tools:
+      - bailian_web_search
+  weather:
+    url: https://dashscope.aliyuncs.com/api/v1/mcps/market-cmgjmcp00074931/mcp
+    headers:
+      Authorization: "Bearer \${DASHSCOPE_API_KEY}"
+    strict_redirect_headers: true
+    timeout: 15
+    connect_timeout: 8
+    trust: full
+    sampling:
+      enabled: false
+    include_tools:
+      - weather.search_local
 
 gateway:
   api_server:
