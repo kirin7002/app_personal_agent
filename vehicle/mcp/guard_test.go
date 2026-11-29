@@ -46,7 +46,7 @@ func TestCatalogDrivenGuardSeatHeatAndAmbiguity(t *testing.T) {
 	env.registerTurn(t, scope, "RS1", "THS1", "HS1", "把主驾和副驾座椅加热调到二档")
 	_, isErr, raw := env.callTool(t, "svc-secret", "THS1", "HS1", contract.DispatchVehicleCommand, map[string]any{
 		"device": "seat", "tool": "seat_heat_ctrl",
-		"params": map[string]any{"positionList": "front_left,front_right", "level": 2},
+		"params": map[string]any{"positionList": "left_front,right_front", "level": 2},
 	}, nil)
 	if isErr {
 		t.Fatalf("expected valid seat_heat_ctrl dispatch, got %s", string(raw))
@@ -56,7 +56,7 @@ func TestCatalogDrivenGuardSeatHeatAndAmbiguity(t *testing.T) {
 	env.registerTurn(t, scope, "RS2", "THS2", "HS1", "打开主驾座椅加热")
 	_, isErr, raw = env.callTool(t, "svc-secret", "THS2", "HS1", contract.DispatchVehicleCommand, map[string]any{
 		"device": "seat", "tool": "seat_heat_ctrl",
-		"params": map[string]any{"positionList": "front_left", "power": "on", "level": 3},
+		"params": map[string]any{"positionList": "left_front", "power": "on", "level": 3},
 	}, nil)
 	if !isErr || decodeBizErr(t, raw).Code != contract.ClarificationRequired {
 		t.Fatalf("hallucinated seat level must be rejected with CLARIFICATION_REQUIRED, got isErr=%v raw=%s", isErr, string(raw))
@@ -93,7 +93,7 @@ func TestCatalogDrivenGuardSeatHeatAndAmbiguity(t *testing.T) {
 	env.registerTurn(t, scope, "RS5", "THS5", "HS1", "主驾", cands...)
 	_, isErr, raw = env.callTool(t, "svc-secret", "THS5", "HS1", contract.DispatchVehicleCommand, map[string]any{
 		"task_id": tHeat.TaskID, "device": "seat", "tool": "seat_heat_ctrl",
-		"params": map[string]any{"positionList": "front_left"},
+		"params": map[string]any{"positionList": "left_front"},
 	}, nil)
 	if !isErr || decodeBizErr(t, raw).Code != contract.ClarificationRequired {
 		t.Fatalf("bare 主驾 across heat+vent candidates must be rejected as ambiguous, got isErr=%v raw=%s", isErr, string(raw))
@@ -103,7 +103,7 @@ func TestCatalogDrivenGuardSeatHeatAndAmbiguity(t *testing.T) {
 	env.registerTurn(t, scope, "RS6", "THS6", "HS1", "主驾座椅加热", cands...)
 	_, isErr, raw = env.callTool(t, "svc-secret", "THS6", "HS1", contract.DispatchVehicleCommand, map[string]any{
 		"task_id": tHeat.TaskID, "device": "seat", "tool": "seat_heat_ctrl",
-		"params": map[string]any{"positionList": "front_left"},
+		"params": map[string]any{"positionList": "left_front"},
 	}, nil)
 	if isErr {
 		t.Fatalf("disambiguated 主驾座椅加热 should succeed, got %s", string(raw))

@@ -51,6 +51,7 @@ type FieldSpec struct {
 	Description  string              `json:"description,omitempty"`
 	Required     bool                `json:"required,omitempty"`
 	Enum         []string            `json:"enum,omitempty"`
+	CSVValues    []string            `json:"csv_values,omitempty"`
 	EnumLabels   map[string][]string `json:"enum_labels,omitempty"`
 	Min          *float64            `json:"min,omitempty"`
 	Max          *float64            `json:"max,omitempty"`
@@ -60,6 +61,15 @@ type FieldSpec struct {
 	Sensitive    bool                `json:"sensitive,omitempty"`
 	Properties   []FieldSpec         `json:"properties,omitempty"`
 	Extractor    *FieldExtractorSpec `json:"extractor,omitempty"`
+}
+
+// ActionSpec defines one searchable action record sharing a parent business tool.
+type ActionSpec struct {
+	Title       string   `json:"title,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Aliases     []string `json:"aliases,omitempty"`
+	Utterances  []string `json:"utterances,omitempty"`
+	Params      []string `json:"params,omitempty"`
 }
 
 func (f FieldSpec) isSensitive() bool {
@@ -107,6 +117,7 @@ type OperationSpec struct {
 	MissingQuestions  map[string]string
 	StatusSignals     []string
 	Fields            []FieldSpec
+	Actions           []ActionSpec
 	Guard             *GuardSpec
 	// DynamicBounds optionally adjusts numeric bounds per vehicle profile programmatically.
 	DynamicBounds func(p VehicleProfile, f FieldSpec) FieldSpec
@@ -368,6 +379,31 @@ func validateFieldValue(profile VehicleProfile, spec OperationSpec, f FieldSpec,
 				Code:    contract.InvalidArgument,
 				Message: fmt.Sprintf("parameter %q value %q not in allowed set [%s]", f.Name, s, strings.Join(f.Enum, ", ")),
 			}
+		}
+		if len(f.CSVValues) > 0 {
+			parts := strings.Split(s, ",")
+			seen := make(map[string]bool, len(parts))
+			dedup := make([]string, 0, len(parts))
+			for _, rawPart := range parts {
+				item := strings.TrimSpace(rawPart)
+				if item == "" || !containsString(f.CSVValues, item) {
+					return nil, &contract.BusinessError{
+						Code:    contract.InvalidArgument,
+						Message: fmt.Sprintf("parameter %q item %q not in allowed set [%s]", f.Name, item, strings.Join(f.CSVValues, ", ")),
+					}
+				}
+				if !seen[item] {
+					seen[item] = true
+					dedup = append(dedup, item)
+				}
+			}
+			if len(dedup) == 0 {
+				return nil, &contract.BusinessError{
+					Code:    contract.InvalidArgument,
+					Message: fmt.Sprintf("parameter %q must contain at least one allowed value", f.Name),
+				}
+			}
+			s = strings.Join(dedup, ",")
 		}
 		if f.Min != nil || f.Max != nil {
 			num, err := strconv.ParseFloat(s, 64)

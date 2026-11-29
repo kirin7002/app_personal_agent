@@ -43,6 +43,7 @@ type OperationConfig struct {
 	MissingQuestions  map[string]string   `json:"missing_questions,omitempty"`
 	StatusSignals     []string            `json:"status_signals,omitempty"`
 	Fields            []FieldSpec         `json:"fields"`
+	Actions           []ActionSpec        `json:"actions,omitempty"`
 	Guard             *GuardSpec          `json:"guard,omitempty"`
 }
 
@@ -139,6 +140,7 @@ func ParseCatalogJSON(raw []byte) (CatalogBundle, []OperationSpec, error) {
 			MissingQuestions:  cfg.MissingQuestions,
 			StatusSignals:     cfg.StatusSignals,
 			Fields:            cfg.Fields,
+			Actions:           cfg.Actions,
 			Guard:             cfg.Guard,
 		})
 	}
@@ -213,4 +215,20 @@ func NewBusinessMCPService(telemetry TelemetryProvider) (*Service, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// NewServiceForMode builds a catalog service for the requested mode:
+// "demo" (default 6-op demo catalog), "basic" (19 business basic control tools),
+// or "business" (all 31 business MCP tools).
+func NewServiceForMode(mode string, telemetry TelemetryProvider) (*Service, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "demo":
+		return NewService(telemetry), nil
+	case "basic", "basic_control":
+		return NewBasicControlService(telemetry)
+	case "business", "business_mcp":
+		return NewBusinessMCPService(telemetry)
+	default:
+		return nil, fmt.Errorf("unsupported catalog mode %q (use demo, basic, or business)", mode)
+	}
 }

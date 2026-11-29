@@ -203,19 +203,25 @@ func (s *Service) register(ctx context.Context, turn contract.VehicleTurn) (Reco
 	if capabilities == nil {
 		capabilities = []contract.Capability{}
 	}
+	// Deduplicate recalled capabilities by canonical operation while preserving order.
+	dedupCaps := make([]contract.Capability, 0, len(capabilities)+len(pending))
+	seenOps := make(map[contract.Operation]bool, len(capabilities)+len(pending))
+	for _, capability := range capabilities {
+		if seenOps[capability.Operation] {
+			continue
+		}
+		seenOps[capability.Operation] = true
+		dedupCaps = append(dedupCaps, capability)
+	}
+	capabilities = dedupCaps
+
 	versions := make([]contract.CandidateVersion, 0, len(pending))
 	pendingIDs := make([]string, 0, len(pending))
 	for _, candidate := range pending {
 		versions = append(versions, contract.CandidateVersion{TaskID: candidate.TaskID, Version: candidate.Version})
 		pendingIDs = append(pendingIDs, candidate.TaskID)
-		found := false
-		for _, capability := range capabilities {
-			if capability.Operation == candidate.Operation {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !seenOps[candidate.Operation] {
+			seenOps[candidate.Operation] = true
 			capabilities = append(capabilities, contract.Capability{
 				Operation: candidate.Operation, MCPTool: contract.DispatchVehicleCommand, ParamsSchema: candidate.ParamsSchema,
 			})

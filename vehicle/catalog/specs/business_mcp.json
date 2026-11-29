@@ -23,10 +23,41 @@
         ["temperature", "temperature_tune"],
         ["wind_level", "wind_level_tune"]
       ],
+      "actions": [
+        {
+          "title": "空调开关",
+          "description": "打开或关闭车内空调电源",
+          "aliases": ["开空调", "打开空调", "开启空调", "关空调", "关闭空调"],
+          "utterances": ["打开空调", "关闭空调"],
+          "params": ["power", "operate"]
+        },
+        {
+          "title": "空调温度调节",
+          "description": "设置空调目标温度或相对升高降低温度",
+          "aliases": ["调温度", "设温度", "空调温度", "制冷", "制热", "冷风", "暖风"],
+          "utterances": ["打开空调调到24度", "空调温度调高2度", "把空调调低两度"],
+          "params": ["power", "temperature", "temperature_tune", "mode"]
+        },
+        {
+          "title": "空调风量调节",
+          "description": "设置空调风速档位或相对调大调小风量",
+          "aliases": ["风量", "风速", "调风量", "调风速", "风大一点", "风小一点"],
+          "utterances": ["把空调风量调大一档", "把风速调到3档", "风量调小一档"],
+          "params": ["power", "wind_level", "wind_level_tune"]
+        },
+        {
+          "title": "风挡除霜与预设模式",
+          "description": "控制极速制冷、极速制热、快速除味、风挡除霜及内外循环",
+          "aliases": ["除霜", "除雾", "风挡除霜", "内外循环", "内循环", "外循环", "极速制冷", "极速制热", "快速除味"],
+          "utterances": ["打开风挡除霜", "开启内循环", "打开极速制冷"],
+          "params": ["power", "premode", "windshield_switch", "circle"]
+        }
+      ],
       "fields": [
         {
           "name": "power",
           "type": "string",
+          "description": "空调开关，['on'=开,'off'=关]",
           "required": true,
           "enum": ["on", "off"],
           "enum_labels": { "on": ["打开", "开启"], "off": ["关闭"] },
@@ -34,7 +65,7 @@
           "extractor": {
             "kind": "enum_alias",
             "value_aliases": {
-              "on": ["打开空调", "开空调", "开启空调", "空调开", "调高", "调低", "调到", "设成", "制冷", "制热", "除霜", "除雾", "内循环", "外循环", "打开", "开启"],
+              "on": ["打开空调", "开空调", "开启空调", "空调开", "调高", "调低", "调大", "调小", "加大", "减小", "调到", "设成", "制冷", "制热", "除霜", "除雾", "内循环", "外循环", "极速制冷", "极速制热", "快速除味", "自动", "手动", "通风", "打开", "开启"],
               "off": ["关闭空调", "关空调", "空调关", "关闭"]
             }
           }
@@ -42,6 +73,7 @@
         {
           "name": "premode",
           "type": "string",
+          "description": "预设模式，['1'=打开极速制冷,'2'=打开极速制热,'3'=打开快速除味,'4'=打开风挡除霜,'5'=关闭风挡除霜,'6'=关闭极速制冷,'7'=关闭极速制热,'8'=关闭快速除味]",
           "enum": ["1", "2", "3", "4", "5", "6", "7", "8"],
           "enum_labels": {
             "1": ["极速制冷"],
@@ -54,10 +86,16 @@
             "8": ["关闭快速除味"]
           }
         },
-        { "name": "operate", "type": "string", "enum": ["auto", "manual"] },
+        {
+          "name": "operate",
+          "type": "string",
+          "description": "操作模式，['auto'=自动,'manual'=手动]",
+          "enum": ["auto", "manual"]
+        },
         {
           "name": "temperature",
           "type": "string",
+          "description": "空调温度，数字整型字符串，如 '24'",
           "dynamic_bound": "temperature_c",
           "extractor": {
             "kind": "number",
@@ -70,6 +108,7 @@
         {
           "name": "temperature_tune",
           "type": "string",
+          "description": "温度相对调节值，如 '+3' 升高3度、'-2' 降低2度，与 temperature 互斥",
           "extractor": {
             "kind": "relative_tune",
             "unit_pattern": "(?:度|℃|°c)?"
@@ -78,6 +117,9 @@
         {
           "name": "wind_level",
           "type": "string",
+          "description": "空调风速档位，数字整型字符串，如 '2'",
+          "min": 1,
+          "max": 8,
           "extractor": {
             "kind": "number",
             "unit_pattern": "(?:档|挡|级)",
@@ -88,17 +130,33 @@
         {
           "name": "wind_level_tune",
           "type": "string",
+          "description": "风速相对调节值，如 '+1' 升高1档、'-2' 降低2档，与 wind_level 互斥",
           "extractor": {
             "kind": "relative_tune",
             "unit_pattern": "(?:档|挡|级)?"
           }
         },
-        { "name": "mode", "type": "string", "enum": ["nohotcold", "hot", "cold"] },
-        { "name": "windshield_switch", "type": "string", "enum": ["on", "off"] },
-        { "name": "circle", "type": "string", "enum": ["in", "out"] }
+        {
+          "name": "mode",
+          "type": "string",
+          "description": "空调模式，['nohotcold'=通风,'hot'=制热,'cold'=制冷]",
+          "enum": ["nohotcold", "hot", "cold"]
+        },
+        {
+          "name": "windshield_switch",
+          "type": "string",
+          "description": "风挡加热开关，['on'=开,'off'=关]",
+          "enum": ["on", "off"]
+        },
+        {
+          "name": "circle",
+          "type": "string",
+          "description": "内外循环模式，['in'=内循环,'out'=外循环]",
+          "enum": ["in", "out"]
+        }
       ],
       "guard": {
-        "device_keywords": ["空调", "温度", "风量", "风速", "制冷", "制热", "冷风", "暖风", "除霜", "除雾", "循环", "除味"],
+        "device_keywords": ["空调", "温度", "风量", "风速", "制冷", "制热", "冷风", "暖风", "除霜", "除雾", "循环", "除味", "风挡"],
         "positive_verbs": ["开", "打开", "开启", "关", "关闭", "调", "设", "升", "降", "加大", "减小"],
         "relative_action_keywords": ["调高", "调低", "升高", "降低", "调大", "调小", "加大", "减小", "高一点", "低一点"]
       }
@@ -119,22 +177,26 @@
         {
           "name": "positionList",
           "type": "string",
+          "description": "座椅位置，多个位置用英文逗号分隔。可选值：left_front(主驾/一排左侧)、right_front(副驾/一排右侧)、left_rear(二排左侧)、right_rear(二排右侧)、left_third(三排左侧)、right_third(三排右侧)",
           "required": true,
+          "csv_values": ["left_front", "right_front", "left_rear", "right_rear", "left_third", "right_third"],
           "question": "要调节哪个位置的座椅加热？",
           "extractor": {
             "kind": "enum_alias",
             "value_aliases": {
-              "front_left": ["主驾", "驾驶座", "左前", "前排左"],
-              "front_right": ["副驾", "右前", "前排右"],
-              "rear_left": ["左后", "后排左", "二排左"],
-              "rear_right": ["右后", "后排右", "二排右"],
-              "all": ["全部", "所有座椅", "全车"]
+              "left_front": ["主驾", "驾驶座", "左前", "前排左", "一排左", "第一排", "前排", "全部", "所有座椅", "全车"],
+              "right_front": ["副驾", "右前", "前排右", "一排右", "第一排", "前排", "全部", "所有座椅", "全车"],
+              "left_rear": ["左后", "后排左", "二排左", "第二排", "二排", "后排", "全部", "所有座椅", "全车"],
+              "right_rear": ["右后", "后排右", "二排右", "第二排", "二排", "后排", "全部", "所有座椅", "全车"],
+              "left_third": ["三排左", "第三排左", "第三排", "三排", "全部", "所有座椅", "全车"],
+              "right_third": ["三排右", "第三排右", "第三排", "三排", "全部", "所有座椅", "全车"]
             }
           }
         },
         {
           "name": "power",
           "type": "string",
+          "description": "座椅加热开关，['on'=开,'off'=关]",
           "enum": ["on", "off"],
           "extractor": {
             "kind": "enum_alias",
@@ -147,6 +209,7 @@
         {
           "name": "level",
           "type": "integer",
+          "description": "加热挡位，数字整型 (1-3 档)",
           "min": 1,
           "max": 3,
           "extractor": {
@@ -179,22 +242,24 @@
         {
           "name": "positionList",
           "type": "string",
+          "description": "座椅位置，多个位置用英文逗号分隔。可选值：left_front(主驾/一排左侧)、right_front(副驾/一排右侧)、left_rear(二排左侧)、right_rear(二排右侧)",
           "required": true,
+          "csv_values": ["left_front", "right_front", "left_rear", "right_rear"],
           "question": "要调节哪个位置的座椅通风？",
           "extractor": {
             "kind": "enum_alias",
             "value_aliases": {
-              "front_left": ["主驾", "驾驶座", "左前"],
-              "front_right": ["副驾", "右前"],
-              "rear_left": ["左后", "后排左"],
-              "rear_right": ["右后", "后排右"],
-              "all": ["全部", "全车"]
+              "left_front": ["主驾", "驾驶座", "左前", "前排左", "一排左", "第一排", "前排", "全部", "所有座椅", "全车"],
+              "right_front": ["副驾", "右前", "前排右", "一排右", "第一排", "前排", "全部", "所有座椅", "全车"],
+              "left_rear": ["左后", "后排左", "二排左", "第二排", "二排", "后排", "全部", "所有座椅", "全车"],
+              "right_rear": ["右后", "后排右", "二排右", "第二排", "二排", "后排", "全部", "所有座椅", "全车"]
             }
           }
         },
         {
           "name": "power",
           "type": "string",
+          "description": "座椅通风开关，['on'=开,'off'=关]",
           "enum": ["on", "off"],
           "extractor": {
             "kind": "enum_alias",
@@ -204,6 +269,7 @@
         {
           "name": "level",
           "type": "integer",
+          "description": "通风挡位，数字整型 (1-3 档)",
           "min": 1,
           "max": 3,
           "extractor": { "kind": "integer", "unit_pattern": "(?:档|挡|级)?", "min": 1, "max": 3, "allow_bare_number": true }
@@ -228,19 +294,20 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['reset'=三排座椅打开||二排复位,'back'=二排座椅打开||三排座椅关闭]",
           "required": true,
           "enum": ["reset", "back"],
-          "enum_labels": { "reset": ["复位", "还原"], "back": ["放倒", "后仰"] },
+          "enum_labels": { "reset": ["复位", "还原", "三排打开"], "back": ["放倒", "后仰", "三排关闭"] },
           "question": "后排座椅要复位还是放倒？",
           "extractor": {
             "kind": "enum_alias",
-            "value_aliases": { "reset": ["复位", "还原", "恢复"], "back": ["放倒", "后仰", "折叠"] }
+            "value_aliases": { "reset": ["复位", "还原", "恢复", "三排座椅打开", "三排打开"], "back": ["放倒", "后仰", "折叠", "二排座椅打开", "三排座椅关闭", "三排关闭"] }
           }
         }
       ],
       "guard": {
         "device_keywords": ["后排座椅", "二排", "三排", "座椅"],
-        "positive_verbs": ["复位", "放倒", "还原", "折叠"]
+        "positive_verbs": ["复位", "放倒", "还原", "折叠", "打开", "关闭"]
       }
     },
     {
@@ -258,6 +325,7 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['unlock'=解锁,'lock'=闭锁]",
           "required": true,
           "enum": ["unlock", "lock"],
           "enum_labels": { "unlock": ["解锁", "开锁"], "lock": ["锁车", "闭锁", "上锁"] },
@@ -284,7 +352,7 @@
       "downstream_tool": "car_window_ctrl",
       "title": "车窗开度控制",
       "category": "车身控制",
-      "description": "控制车窗全关、透气缝、半开或全开（open_pct: 0/2/5/10）",
+      "description": "控制全车车窗统一开度：关闭、微开透气、半开或全开（仅支持 open_pct: 0/2/5/10，不支持单窗位置控制）",
       "aliases": ["车窗", "关窗", "开窗", "车窗透气", "升窗", "降窗", "窗户", "车门玻璃"],
       "utterances": ["把车窗全关上", "车窗开一点透气", "打开车窗"],
       "anti_examples": ["天窗", "遮阳帘", "车窗关了吗", "车窗状态"],
@@ -292,16 +360,17 @@
         {
           "name": "open_pct",
           "type": "string",
+          "description": "车窗位置,['0'=关闭,'2'=微开,'5'=打开||半开,'10'=全开]",
           "required": true,
           "enum": ["0", "2", "5", "10"],
-          "enum_labels": { "0": ["关闭", "全关"], "2": ["透气", "一条缝"], "5": ["半开"], "10": ["全开", "打开"] },
+          "enum_labels": { "0": ["关闭", "全关"], "2": ["透气", "微开", "一条缝"], "5": ["打开", "半开"], "10": ["全开", "打开"] },
           "question": "车窗要关闭、透气、半开还是全开？",
           "extractor": {
             "kind": "enum_alias",
             "value_aliases": {
               "0": ["关", "关闭", "全关", "升窗", "摇上"],
               "2": ["透气", "留缝", "一条缝", "微开"],
-              "5": ["半开", "一半"],
+              "5": ["半开", "一半", "打开", "开窗", "降窗", "摇下"],
               "10": ["全开", "打开", "开窗", "降窗", "摇下"]
             }
           }
@@ -326,20 +395,22 @@
         {
           "name": "positionList",
           "type": "string",
+          "description": "侧滑门位置，多个位置用英文逗号分隔。可选值：secondRowPassengerSide(右侧滑门)、secondRowDriverSide(左侧滑门)",
           "required": true,
+          "csv_values": ["secondRowDriverSide", "secondRowPassengerSide"],
           "question": "要控制左侧还是右侧滑门？",
           "extractor": {
             "kind": "enum_alias",
             "value_aliases": {
-              "left": ["左", "左侧", "左边", "左滑门"],
-              "right": ["右", "右侧", "右边", "右滑门"],
-              "both": ["两边", "双侧", "全部"]
+              "secondRowDriverSide": ["左", "左侧", "左边", "左滑门", "左侧滑门", "主驾侧", "两边", "双侧", "全部"],
+              "secondRowPassengerSide": ["右", "右侧", "右边", "右滑门", "右侧滑门", "副驾侧", "两边", "双侧", "全部"]
             }
           }
         },
         {
           "name": "operate",
           "type": "string",
+          "description": "操作，['0'=关,'100'=开]",
           "required": true,
           "enum": ["0", "100"],
           "enum_labels": { "0": ["关闭"], "100": ["打开"] },
@@ -370,6 +441,7 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['0'=关,'100'=开]",
           "required": true,
           "enum": ["0", "100"],
           "enum_labels": { "0": ["关闭"], "100": ["打开"] },
@@ -401,6 +473,7 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['true'=开,'false'=关]",
           "required": true,
           "enum": ["true", "false"],
           "enum_labels": { "true": ["打开"], "false": ["关闭"] },
@@ -432,19 +505,20 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "天窗操作,['0'=关闭天窗,'1'=天窗通风,'10'=天窗全开]",
           "required": true,
           "enum": ["0", "1", "10"],
-          "enum_labels": { "0": ["关闭"], "1": ["起翘", "透气"], "10": ["打开", "全开"] },
+          "enum_labels": { "0": ["关闭"], "1": ["起翘", "透气", "通风"], "10": ["打开", "全开"] },
           "question": "天窗要关闭、透气还是全开？",
           "extractor": {
             "kind": "enum_alias",
-            "value_aliases": { "0": ["关", "关闭"], "1": ["起翘", "透气", "微开"], "10": ["开", "打开", "全开"] }
+            "value_aliases": { "0": ["关", "关闭"], "1": ["起翘", "透气", "通风", "微开"], "10": ["开", "打开", "全开"] }
           }
         }
       ],
       "guard": {
         "device_keywords": ["天窗"],
-        "positive_verbs": ["开", "打开", "关", "关闭", "起翘", "透气"]
+        "positive_verbs": ["开", "打开", "关", "关闭", "起翘", "透气", "通风"]
       }
     },
     {
@@ -462,13 +536,14 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "遮阳帘操作,['0'=全关,'1'=半开,'10'=全开]",
           "required": true,
           "enum": ["0", "1", "10"],
           "enum_labels": { "0": ["关闭"], "1": ["半开"], "10": ["打开", "全开"] },
           "question": "遮阳帘要打开、半开还是关闭？",
           "extractor": {
             "kind": "enum_alias",
-            "value_aliases": { "0": ["关", "关闭", "拉上"], "1": ["半开", "一半"], "10": ["开", "打开", "拉开"] }
+            "value_aliases": { "0": ["关", "关闭", "拉上"], "1": ["半开", "一半"], "10": ["开", "打开", "全开", "拉开"] }
           }
         }
       ],
@@ -492,6 +567,7 @@
         {
           "name": "power",
           "type": "string",
+          "description": "开关，['on'=开,'off'=关]",
           "required": true,
           "enum": ["on", "off"],
           "question": "要打开还是关闭方向盘加热？",
@@ -518,6 +594,7 @@
         {
           "name": "power",
           "type": "string",
+          "description": "开关，['on'=开,'off'=关]",
           "required": true,
           "enum": ["on", "off"],
           "question": "要打开还是关闭后视镜加热？",
@@ -544,6 +621,7 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['ptcon'=开,'ptcoff'=关]",
           "required": true,
           "enum": ["ptcon", "ptcoff"],
           "enum_labels": { "ptcon": ["开启", "打开"], "ptcoff": ["关闭"] },
@@ -571,6 +649,7 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['start'=开始充电,'finish'=结束充电]",
           "required": true,
           "enum": ["start", "finish"],
           "enum_labels": { "start": ["开始", "启动"], "finish": ["停止", "结束"] },
@@ -601,6 +680,7 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['unlock'=解锁]",
           "required": true,
           "enum": ["unlock"],
           "question": "确认要解锁充电枪吗？",
@@ -626,6 +706,7 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['on'=开,'off'=关]",
           "required": true,
           "enum": ["on", "off"],
           "question": "要打开还是关闭健康充电？",
@@ -651,6 +732,7 @@
         {
           "name": "operate",
           "type": "string",
+          "description": "操作,['true'=打开|鸣笛,'false'=关闭]",
           "required": true,
           "enum": ["true", "false"],
           "question": "要开启还是停止鸣笛寻车？",
@@ -669,15 +751,15 @@
       "downstream_tool": "navi_ctrl",
       "title": "车机导航下发",
       "category": "导航出行",
-      "description": "将目标地点的名称、经纬度和地址下发到车机开始导航",
+      "description": "将可信 POI 的名称、经纬度、详细地址与高德 POI ID 下发到车机开始导航",
       "aliases": ["车机导航", "导航去", "发送地址到车", "路线导航"],
       "utterances": ["导航去杭州西湖", "把目的地发送到车机导航"],
       "fields": [
-        { "name": "name", "type": "string", "required": true, "question": "要导航去哪个目的地？", "extractor": { "kind": "free_text" } },
-        { "name": "longitude", "type": "string", "required": true, "extractor": { "kind": "free_text" } },
-        { "name": "latitude", "type": "string", "required": true, "extractor": { "kind": "free_text" } },
-        { "name": "address", "type": "string", "required": true, "extractor": { "kind": "free_text" } },
-        { "name": "id", "type": "string", "required": true, "extractor": { "kind": "free_text" } }
+        { "name": "name", "type": "string", "description": "目的地地址名称", "required": true, "question": "要导航去哪个目的地？", "extractor": { "kind": "free_text" } },
+        { "name": "longitude", "type": "string", "description": "目的地经度", "required": true, "min": -180, "max": 180, "extractor": { "kind": "free_text" } },
+        { "name": "latitude", "type": "string", "description": "目的地纬度", "required": true, "min": -90, "max": 90, "extractor": { "kind": "free_text" } },
+        { "name": "address", "type": "string", "description": "目的地详细地址", "required": true, "extractor": { "kind": "free_text" } },
+        { "name": "id", "type": "string", "description": "高德地图 POI ID", "required": true, "extractor": { "kind": "free_text" } }
       ],
       "guard": {
         "device_keywords": ["导航", "目的地", "路线", "去"],

@@ -34,6 +34,13 @@ const (
 	ungatedToolFactor  = 0.12
 	intentMatchBoost   = 1.24
 	intentMismatchDrop = 0.78
+
+	// Dynamic candidate sizing controls (VC01).
+	clearWinnerMinScore        = 8.0
+	clearWinnerScoreRatio      = 1.6
+	closeCandidateScoreRatio   = 0.45
+	maxSingleClauseSchemaBytes = 4096
+	maxMultiClauseSchemaBytes  = 6144
 )
 
 var (
@@ -150,18 +157,35 @@ var (
 
 type precomputedEntry struct {
 	spec         OperationSpec
+	toolKey      string
 	weights      map[string]float64
 	gatedWeights map[string]float64
 	normTitle    string
 	normNames    []string
 	normAliases  []string
+	deviceTerms  []string
 	antiExamples []string
 	gateKeywords []string
 }
 
 type precomputedBM25 struct {
-	entries []precomputedEntry
-	byOp    map[contract.Operation]int
+	entries      []precomputedEntry
+	byOp         map[contract.Operation][]int
+	exactAliases map[string][]int
+}
+
+// SearchTrace summarizes how a capability search matched and pruned candidates.
+type SearchTrace struct {
+	MatchSource    string // "alias_exact", "alias_clear", "bm25", "empty"
+	CandidateCount int
+	TotalSchemaLen int
+}
+
+func businessToolKey(sp OperationSpec) string {
+	if sp.DownstreamTool != "" && sp.DownstreamTool == sp.Operation.Tool {
+		return sp.DownstreamTool
+	}
+	return sp.Operation.Device + "." + sp.Operation.Tool
 }
 
 func normalizeAutomotiveText(text string, stripPositions bool) string {
@@ -266,13 +290,74 @@ func countTermFreq(tokens []string) map[string]int {
 	return tf
 }
 
-func collectFieldTokens(spec OperationSpec) (titleToks, slotToks, triggerToks, nameToks, catToks, descToks, gatedToks []string) {
-	titleToks = tokenize(normalizeAutomotiveText(spec.Title, true))
+type indexRecord struct {
+	spec        OperationSpec
+	title       string
+	description string
+	aliases     []string
+	utterances  []string
+	fields      []FieldSpec
+}
 
-	hasGate := len(spec.GateKeywords) > 0
+func expandIndexRecords(specs []OperationSpec) []indexRecord {
+	records := make([]indexRecord, 0, len(specs))
+	for _, sp := range specs {
+		records = append(records, indexRecord{
+			spec:        sp,
+			title:       sp.Title,
+			description: sp.Description,
+			aliases:     sp.Aliases,
+			utterances:  sp.Utterances,
+			fields:      sp.Fields,
+		})
+		if len(sp.Actions) == 0 {
+			continue
+		}
+		fieldByName := make(map[string]FieldSpec, len(sp.Fields))
+		for _, f := range sp.Fields {
+			fieldByName[f.Name] = f
+		}
+		for _, act := range sp.Actions {
+			title := strings.TrimSpace(act.Title)
+			if title == "" {
+				title = sp.Title
+			}
+			desc := strings.TrimSpace(act.Description)
+			if desc == "" {
+				desc = sp.Description
+			}
+			var actFields []FieldSpec
+			if len(act.Params) > 0 {
+				for _, pn := range act.Params {
+					if f, ok := fieldByName[pn]; ok {
+						actFields = append(actFields, f)
+					}
+				}
+			}
+			if len(actFields) == 0 {
+				actFields = sp.Fields
+			}
+			records = append(records, indexRecord{
+				spec:        sp,
+				title:       title,
+				description: desc,
+				aliases:     act.Aliases,
+				utterances:  act.Utterances,
+				fields:      actFields,
+			})
+		}
+	}
+	return records
+}
+
+func collectRecordFieldTokens(rec indexRecord) (titleToks, slotToks, triggerToks, nameToks, catToks, descToks, gatedToks []string) {
+	sp := rec.spec
+	titleToks = tokenize(normalizeAutomotiveText(rec.title, true))
+
+	hasGate := len(sp.GateKeywords) > 0
 	var slotBuf strings.Builder
 	var gatedBuf strings.Builder
-	for _, f := range spec.Fields {
+	for _, f := range rec.fields {
 		if f.isSensitive() {
 			continue
 		}
@@ -299,7 +384,7 @@ func collectFieldTokens(spec OperationSpec) (titleToks, slotToks, triggerToks, n
 			}
 		}
 	}
-	for _, gt := range spec.GatedTerms {
+	for _, gt := range sp.GatedTerms {
 		gatedBuf.WriteString(gt)
 		gatedBuf.WriteByte(' ')
 	}
@@ -307,38 +392,40 @@ func collectFieldTokens(spec OperationSpec) (titleToks, slotToks, triggerToks, n
 	gatedToks = tokenize(normalizeAutomotiveText(gatedBuf.String(), true))
 
 	var trigBuf strings.Builder
-	for _, a := range spec.Aliases {
+	for _, a := range rec.aliases {
 		trigBuf.WriteString(a)
 		trigBuf.WriteByte(' ')
 	}
-	for _, u := range spec.Utterances {
+	for _, u := range rec.utterances {
 		trigBuf.WriteString(u)
 		trigBuf.WriteByte(' ')
 	}
 	triggerToks = tokenize(normalizeAutomotiveText(trigBuf.String(), true))
 
 	var nameBuf strings.Builder
-	nameBuf.WriteString(spec.Operation.Device)
+	nameBuf.WriteString(sp.Operation.Device)
 	nameBuf.WriteByte(' ')
-	nameBuf.WriteString(spec.Operation.Tool)
-	if spec.DownstreamTool != "" && spec.DownstreamTool != spec.Operation.Tool {
+	nameBuf.WriteString(sp.Operation.Tool)
+	if sp.DownstreamTool != "" && sp.DownstreamTool != sp.Operation.Tool {
 		nameBuf.WriteByte(' ')
-		nameBuf.WriteString(spec.DownstreamTool)
+		nameBuf.WriteString(sp.DownstreamTool)
 	}
 	nameToks = tokenize(nameBuf.String())
 
-	catToks = tokenize(normalizeAutomotiveText(spec.Category, true))
-	descToks = tokenize(normalizeAutomotiveText(stripAntiExampleClauses(spec.Description), true))
+	catToks = tokenize(normalizeAutomotiveText(sp.Category, true))
+	descToks = tokenize(normalizeAutomotiveText(stripAntiExampleClauses(rec.description), true))
 	return
 }
 
-// buildPrecomputedBM25 computes sparse 6-field weighted BM25 tables at startup/load time
-// so runtime recall is O(query_terms * enabled_specs) table lookup (< 1 ms).
+// buildPrecomputedBM25 computes sparse 6-field weighted BM25 tables and the exact
+// alias index at startup/load time so runtime recall is O(query_terms * enabled_specs) (< 1 ms).
 func buildPrecomputedBM25(specs []OperationSpec) *precomputedBM25 {
-	n := len(specs)
+	records := expandIndexRecords(specs)
+	n := len(records)
 	idx := &precomputedBM25{
-		entries: make([]precomputedEntry, n),
-		byOp:    make(map[contract.Operation]int, n),
+		entries:      make([]precomputedEntry, n),
+		byOp:         make(map[contract.Operation][]int, len(specs)),
+		exactAliases: make(map[string][]int, n*4),
 	}
 	if n == 0 {
 		return idx
@@ -364,9 +451,9 @@ func buildPrecomputedBM25(specs []OperationSpec) *precomputedBM25 {
 	gatedDF := make(map[string]int)
 	totalGatedLen := 0
 
-	for i, sp := range specs {
-		idx.byOp[sp.Operation] = i
-		t0, t1, t2, t3, t4, t5, tg := collectFieldTokens(sp)
+	for i, rec := range records {
+		idx.byOp[rec.spec.Operation] = append(idx.byOp[rec.spec.Operation], i)
+		t0, t1, t2, t3, t4, t5, tg := collectRecordFieldTokens(rec)
 		allToks := [][]string{t0, t1, t2, t3, t4, t5}
 		for fIdx, toks := range allToks {
 			tf := countTermFreq(toks)
@@ -401,8 +488,22 @@ func buildPrecomputedBM25(specs []OperationSpec) *precomputedBM25 {
 		avgGatedLen = float64(totalGatedLen) / float64(n)
 	}
 
+	addExactAlias := func(key string, entryIdx int) {
+		key = strings.TrimSpace(key)
+		if utf8.RuneCountInString(key) < 2 {
+			return
+		}
+		for _, existing := range idx.exactAliases[key] {
+			if existing == entryIdx {
+				return
+			}
+		}
+		idx.exactAliases[key] = append(idx.exactAliases[key], entryIdx)
+	}
+
 	nf := float64(n)
-	for i, sp := range specs {
+	for i, rec := range records {
+		sp := rec.spec
 		weights := make(map[string]float64)
 		for fIdx := range fields {
 			fc := &fields[fIdx]
@@ -436,13 +537,34 @@ func buildPrecomputedBM25(specs []OperationSpec) *precomputedBM25 {
 		if sp.DownstreamTool != "" && strings.ToLower(sp.DownstreamTool) != normNames[0] {
 			normNames = append(normNames, strings.ToLower(sp.DownstreamTool))
 		}
-		normAliases := make([]string, 0, len(sp.Aliases))
-		for _, a := range sp.Aliases {
-			na := normalizeAutomotiveText(a, true)
-			if utf8.RuneCountInString(na) >= 2 {
+		normTitle := normalizeAutomotiveText(rec.title, false)
+		normAliases := make([]string, 0, len(rec.aliases))
+		seenAlias := make(map[string]bool, len(rec.aliases))
+		for _, a := range rec.aliases {
+			na := normalizeAutomotiveText(a, false)
+			if utf8.RuneCountInString(na) >= 2 && !seenAlias[na] {
+				seenAlias[na] = true
 				normAliases = append(normAliases, na)
+				addExactAlias(na, i)
 			}
 		}
+		if normTitle != "" {
+			addExactAlias(normTitle, i)
+		}
+		for _, nm := range normNames {
+			addExactAlias(nm, i)
+		}
+
+		var devTerms []string
+		if sp.Guard != nil {
+			for _, kw := range sp.Guard.DeviceKeywords {
+				nk := normalizeAutomotiveText(kw, true)
+				if utf8.RuneCountInString(nk) >= 2 {
+					devTerms = append(devTerms, nk)
+				}
+			}
+		}
+
 		anti := make([]string, 0, len(sp.AntiExamples))
 		for _, ae := range sp.AntiExamples {
 			if na := strings.ToLower(strings.TrimSpace(ae)); na != "" {
@@ -458,11 +580,13 @@ func buildPrecomputedBM25(specs []OperationSpec) *precomputedBM25 {
 
 		idx.entries[i] = precomputedEntry{
 			spec:         sp,
+			toolKey:      businessToolKey(sp),
 			weights:      weights,
 			gatedWeights: gated,
-			normTitle:    normalizeAutomotiveText(sp.Title, true),
+			normTitle:    normTitle,
 			normNames:    normNames,
 			normAliases:  normAliases,
+			deviceTerms:  devTerms,
 			antiExamples: anti,
 			gateKeywords: gates,
 		}
@@ -517,6 +641,7 @@ func detectClauseIntent(clause string) string {
 
 func (idx *precomputedBM25) scoreClause(clause string, enabled map[contract.Operation]bool) map[contract.Operation]float64 {
 	rawLower := strings.ToLower(strings.TrimSpace(clause))
+	normFull := normalizeAutomotiveText(clause, false)
 	norm := normalizeAutomotiveText(clause, true)
 	qTokens := tokenize(norm)
 	if len(qTokens) == 0 {
@@ -571,7 +696,7 @@ func (idx *precomputedBM25) scoreClause(clause string, enabled map[contract.Oper
 
 		// 1. Exact title / name / alias match boosts.
 		if gateOpen {
-			if entry.normTitle != "" && utf8.RuneCountInString(entry.normTitle) >= 2 && strings.Contains(norm, entry.normTitle) {
+			if entry.normTitle != "" && utf8.RuneCountInString(entry.normTitle) >= 2 && (strings.Contains(norm, entry.normTitle) || strings.Contains(normFull, entry.normTitle)) {
 				score += exactTitleBoost
 			}
 			for _, nm := range entry.normNames {
@@ -581,7 +706,7 @@ func (idx *precomputedBM25) scoreClause(clause string, enabled map[contract.Oper
 				}
 			}
 			for _, al := range entry.normAliases {
-				if strings.Contains(norm, al) {
+				if strings.Contains(normFull, al) || strings.Contains(norm, al) {
 					score += exactAliasBoost
 					break
 				}
@@ -621,24 +746,178 @@ func (idx *precomputedBM25) scoreClause(clause string, enabled map[contract.Oper
 		}
 
 		if score >= minRecallScore {
-			scores[entry.spec.Operation] = score
+			if score > scores[entry.spec.Operation] {
+				scores[entry.spec.Operation] = score
+			}
 		}
 	}
 	return scores
 }
 
-type scoredOp struct {
-	op    contract.Operation
-	score float64
+func (idx *precomputedBM25) entryAliasCompatible(entry *precomputedEntry, rawLower, norm, intent string, enabled map[contract.Operation]bool) bool {
+	if !enabled[entry.spec.Operation] {
+		return false
+	}
+	if len(entry.gateKeywords) > 0 {
+		gateOpen := false
+		for _, gk := range entry.gateKeywords {
+			if strings.Contains(rawLower, gk) || strings.Contains(norm, gk) {
+				gateOpen = true
+				break
+			}
+		}
+		if !gateOpen {
+			return false
+		}
+	}
+	for _, ae := range entry.antiExamples {
+		if strings.Contains(rawLower, ae) || strings.Contains(norm, ae) {
+			return false
+		}
+	}
+	if intent == "query" && entry.spec.MCPTool != contract.GetVehicleStatus {
+		return false
+	}
+	if intent == "control" && entry.spec.MCPTool != contract.DispatchVehicleCommand {
+		return false
+	}
+	return true
 }
 
-// FindCapabilities implements contract.CapabilityFinder using precomputed 6-field
-// weighted BM25 + vehicle re-ranking + recall-only multi-intent clause union.
-// Recall results are filtered strictly to the target vehicle's enabled capabilities
-// and never restrict subsequent search_vehicle_capabilities calls.
-func (s *Service) FindCapabilities(_ context.Context, scope contract.Scope, text string) ([]contract.Capability, error) {
+// matchUniqueAlias performs exact and clear alias lookup across enabled vehicle capabilities
+// before invoking BM25 scoring. Returns (op, source, true) ONLY when a single business tool
+// matches unambiguously without unexplained competing device/tool keywords.
+func (idx *precomputedBM25) matchUniqueAlias(clause string, enabled map[contract.Operation]bool) (contract.Operation, string, bool) {
+	rawLower := strings.ToLower(strings.TrimSpace(clause))
+	norm := normalizeAutomotiveText(clause, false)
+	if norm == "" {
+		return contract.Operation{}, "", false
+	}
+	intent := detectClauseIntent(clause)
+
+	// 1. Exact alias / title / tool name match.
+	exactCandidates := make(map[string]contract.Operation)
+	checkExactKey := func(key string) {
+		for _, entryIdx := range idx.exactAliases[key] {
+			entry := &idx.entries[entryIdx]
+			if idx.entryAliasCompatible(entry, rawLower, norm, intent, enabled) {
+				exactCandidates[entry.toolKey] = entry.spec.Operation
+			}
+		}
+	}
+	checkExactKey(norm)
+	if rawLower != norm {
+		checkExactKey(rawLower)
+	}
+	if len(exactCandidates) == 1 {
+		for _, op := range exactCandidates {
+			return op, "alias_exact", true
+		}
+	}
+
+	// 2. Clear substring alias match: find all compatible business tools whose alias/title/name appears.
+	matchedTools := make(map[string]contract.Operation)
+	matchedPhrases := make([]string, 0, 2)
+	matchedScheduled := false
+	for i := range idx.entries {
+		entry := &idx.entries[i]
+		if !idx.entryAliasCompatible(entry, rawLower, norm, intent, enabled) {
+			continue
+		}
+		matchedPhrase := ""
+		if entry.normTitle != "" && utf8.RuneCountInString(entry.normTitle) >= 2 && strings.Contains(norm, entry.normTitle) {
+			matchedPhrase = entry.normTitle
+		}
+		if matchedPhrase == "" {
+			for _, nm := range entry.normNames {
+				if nm != "" && strings.Contains(rawLower, nm) {
+					matchedPhrase = nm
+					break
+				}
+			}
+		}
+		if matchedPhrase == "" {
+			for _, al := range entry.normAliases {
+				if strings.Contains(norm, al) {
+					matchedPhrase = al
+					break
+				}
+			}
+		}
+		if matchedPhrase != "" {
+			matchedTools[entry.toolKey] = entry.spec.Operation
+			matchedPhrases = append(matchedPhrases, matchedPhrase)
+			if strings.Contains(entry.spec.Category, "预约") || strings.Contains(entry.normTitle, "预约") || strings.Contains(entry.normTitle, "定时") {
+				matchedScheduled = true
+			}
+		}
+	}
+	if len(matchedTools) != 1 {
+		return contract.Operation{}, "", false
+	}
+
+	var winnerKey string
+	var winnerOp contract.Operation
+	for k, op := range matchedTools {
+		winnerKey, winnerOp = k, op
+	}
+
+	// If utterance requests scheduled/appointment control ("预约"/"定时") and another enabled
+	// tool is a scheduled/appointment tool while the matched alias is immediate-only, defer to BM25.
+	hasScheduleWord := strings.Contains(rawLower, "预约") || strings.Contains(rawLower, "定时")
+	if hasScheduleWord && !matchedScheduled {
+		for i := range idx.entries {
+			entry := &idx.entries[i]
+			if entry.toolKey != winnerKey && enabled[entry.spec.Operation] &&
+				(strings.Contains(entry.spec.Category, "预约") || strings.Contains(entry.normTitle, "预约")) {
+				return contract.Operation{}, "", false
+			}
+		}
+	}
+
+	// Guard against compound/scheduled utterances where another enabled tool's distinctive
+	// device keyword (not already contained in the matched alias) also appears in the clause
+	// (e.g., "预约明天早上8点备车开空调" mentions "备车" -> defer to BM25).
+	explainedByMatched := func(kw string) bool {
+		for _, p := range matchedPhrases {
+			if strings.Contains(p, kw) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range idx.entries {
+		entry := &idx.entries[i]
+		if entry.toolKey == winnerKey || !idx.entryAliasCompatible(entry, rawLower, norm, intent, enabled) {
+			continue
+		}
+		for _, kw := range entry.deviceTerms {
+			if !explainedByMatched(kw) && (strings.Contains(norm, kw) || strings.Contains(rawLower, kw)) {
+				return contract.Operation{}, "", false
+			}
+		}
+	}
+	return winnerOp, "alias_clear", true
+}
+
+type scoredOp struct {
+	op      contract.Operation
+	toolKey string
+	score   float64
+}
+
+// FindCapabilities implements contract.CapabilityFinder using per-vehicle filtering,
+// exact alias fast-path, precomputed 6-field weighted BM25, business-tool deduplication,
+// and score/schema-size adaptive candidate pruning.
+func (s *Service) FindCapabilities(ctx context.Context, scope contract.Scope, text string) ([]contract.Capability, error) {
+	caps, _, err := s.FindCapabilitiesWithTrace(ctx, scope, text)
+	return caps, err
+}
+
+// FindCapabilitiesWithTrace executes capability recall and returns match-path diagnostics.
+func (s *Service) FindCapabilitiesWithTrace(_ context.Context, scope contract.Scope, text string) ([]contract.Capability, SearchTrace, error) {
 	if !scope.Valid() {
-		return nil, &contract.BusinessError{Code: contract.TurnContextInvalid, Message: "invalid scope"}
+		return nil, SearchTrace{}, &contract.BusinessError{Code: contract.TurnContextInvalid, Message: "invalid scope"}
 	}
 	s.mu.RLock()
 	profile, ok := s.profiles[scope.VehicleID]
@@ -650,7 +929,7 @@ func (s *Service) FindCapabilities(_ context.Context, scope contract.Scope, text
 	s.mu.RUnlock()
 
 	if strings.TrimSpace(text) == "" || len(specs) == 0 {
-		return []contract.Capability{}, nil
+		return []contract.Capability{}, SearchTrace{MatchSource: "empty"}, nil
 	}
 	if cache == nil {
 		cache = buildPrecomputedBM25(specs)
@@ -664,34 +943,47 @@ func (s *Service) FindCapabilities(_ context.Context, scope contract.Scope, text
 	}
 
 	clauses := splitRecallClauses(text)
-	merged := make(map[contract.Operation]float64, len(specs))
-	// Guarantee each clause's top candidate is preserved in multi-intent utterances.
+
+	// Fast path: clear unique alias match on single-clause utterances.
+	if len(clauses) == 1 {
+		if op, source, hit := cache.matchUniqueAlias(clauses[0], enabled); hit {
+			sp := specByOp[op]
+			schema := sp.ParamsSchemaFor(profile)
+			return []contract.Capability{{
+				Operation:    sp.Operation,
+				MCPTool:      sp.MCPTool,
+				ParamsSchema: schema,
+			}}, SearchTrace{MatchSource: source, CandidateCount: 1, TotalSchemaLen: len(schema)}, nil
+		}
+	}
+
+	mergedByTool := make(map[string]scoredOp, len(specs))
 	clauseTops := make([]scoredOp, 0, len(clauses))
 	for _, clause := range clauses {
 		cScores := cache.scoreClause(clause, enabled)
-		var bestOp contract.Operation
-		bestScore := 0.0
+		var best scoredOp
 		for op, sc := range cScores {
-			if sc > merged[op] {
-				merged[op] = sc
+			sp := specByOp[op]
+			tk := businessToolKey(sp)
+			if prev, exists := mergedByTool[tk]; !exists || sc > prev.score {
+				mergedByTool[tk] = scoredOp{op: op, toolKey: tk, score: sc}
 			}
-			if sc > bestScore {
-				bestScore = sc
-				bestOp = op
+			if sc > best.score {
+				best = scoredOp{op: op, toolKey: tk, score: sc}
 			}
 		}
-		if bestScore > 0 {
-			clauseTops = append(clauseTops, scoredOp{op: bestOp, score: bestScore})
+		if best.score > 0 {
+			clauseTops = append(clauseTops, best)
 		}
 	}
 
-	if len(merged) == 0 {
-		return []contract.Capability{}, nil
+	if len(mergedByTool) == 0 {
+		return []contract.Capability{}, SearchTrace{MatchSource: "empty"}, nil
 	}
 
-	hits := make([]scoredOp, 0, len(merged))
-	for op, sc := range merged {
-		hits = append(hits, scoredOp{op: op, score: sc})
+	hits := make([]scoredOp, 0, len(mergedByTool))
+	for _, h := range mergedByTool {
+		hits = append(hits, h)
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
 		if hits[i].score == hits[j].score {
@@ -704,39 +996,67 @@ func (s *Service) FindCapabilities(_ context.Context, scope contract.Scope, text
 	})
 
 	limit := defaultRecallTop
+	schemaBudget := maxSingleClauseSchemaBytes
 	if len(clauses) > 1 {
 		limit = multiRecallTop
+		schemaBudget = maxMultiClauseSchemaBytes
+	}
+
+	// Single-clause clear BM25 winner -> send only top-1 candidate to minimize prompt tokens.
+	if len(clauses) == 1 && (len(hits) == 1 || (hits[0].score >= clearWinnerMinScore && hits[0].score >= clearWinnerScoreRatio*hits[1].score)) {
+		limit = 1
 	}
 	if len(hits) < limit {
 		limit = len(hits)
 	}
 
-	chosen := make([]contract.Operation, 0, limit)
-	inChosen := make(map[contract.Operation]bool, limit)
-	for _, h := range hits[:limit] {
-		chosen = append(chosen, h.op)
-		inChosen[h.op] = true
-	}
-	// If a multi-intent clause's #1 match fell outside top-K, include it cleanly.
-	if len(clauses) > 1 {
-		for _, ct := range clauseTops {
-			if !inChosen[ct.op] {
-				chosen = append(chosen, ct.op)
-				inChosen[ct.op] = true
+	out := make([]contract.Capability, 0, limit)
+	inChosen := make(map[string]bool, limit)
+	totalSchemaLen := 0
+	topScore := hits[0].score
+
+	addCandidate := func(h scoredOp, force bool) bool {
+		if inChosen[h.toolKey] {
+			return false
+		}
+		sp := specByOp[h.op]
+		schema := sp.ParamsSchemaFor(profile)
+		if !force && len(out) > 0 {
+			if h.score < topScore*closeCandidateScoreRatio {
+				return false
+			}
+			if totalSchemaLen+len(schema) > schemaBudget {
+				return false
 			}
 		}
-	}
-
-	out := make([]contract.Capability, 0, len(chosen))
-	for _, op := range chosen {
-		sp := specByOp[op]
+		inChosen[h.toolKey] = true
+		totalSchemaLen += len(schema)
 		out = append(out, contract.Capability{
 			Operation:    sp.Operation,
 			MCPTool:      sp.MCPTool,
-			ParamsSchema: sp.ParamsSchemaFor(profile),
+			ParamsSchema: schema,
 		})
+		return true
 	}
-	return out, nil
+
+	// Guarantee each multi-clause top-1 match is included first.
+	if len(clauses) > 1 {
+		for _, ct := range clauseTops {
+			addCandidate(ct, true)
+		}
+	}
+	for i, h := range hits {
+		if len(out) >= limit {
+			break
+		}
+		addCandidate(h, i == 0)
+	}
+
+	return out, SearchTrace{
+		MatchSource:    "bm25",
+		CandidateCount: len(out),
+		TotalSchemaLen: totalSchemaLen,
+	}, nil
 }
 
 // SearchCapabilities serves the search_vehicle_capabilities MCP tool across the full

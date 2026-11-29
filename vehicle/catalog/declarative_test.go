@@ -119,19 +119,24 @@ func TestBusinessMCPComplexValidationRules(t *testing.T) {
 		t.Fatalf("expected valid ac_ctrl call, got %v", err)
 	}
 
-	// 2. seat_heat_ctrl: integer range [1,3] and RequireAnyOf(power, level).
+	// 2. seat_heat_ctrl: integer range [1,3] and RequireAnyOf(power, level), with business MCP positionList tokens.
 	seatOp := contract.Operation{Device: "seat", Tool: "seat_heat_ctrl"}
-	_, _, err = svc.ValidateMutation("V1", seatOp, map[string]any{"positionList": "front_left"}, true)
+	_, _, err = svc.ValidateMutation("V1", seatOp, map[string]any{"positionList": "left_front"}, true)
 	if !errors.As(err, &be) || be.Code != contract.InvalidArgument {
 		t.Fatalf("expected RequireAnyOf failure when neither power nor level supplied, got %v", err)
 	}
+	// Non-business positionList token rejected.
+	_, _, err = svc.ValidateMutation("V1", seatOp, map[string]any{"positionList": "front_left", "level": 2}, true)
+	if !errors.As(err, &be) || be.Code != contract.InvalidArgument {
+		t.Fatalf("expected invalid positionList rejection for front_left, got %v", err)
+	}
 	// Non-integer level rejected.
-	_, _, err = svc.ValidateMutation("V1", seatOp, map[string]any{"positionList": "front_left", "level": 2.5}, true)
+	_, _, err = svc.ValidateMutation("V1", seatOp, map[string]any{"positionList": "left_front", "level": 2.5}, true)
 	if !errors.As(err, &be) || be.Code != contract.InvalidArgument {
 		t.Fatalf("expected integer rejection for level=2.5, got %v", err)
 	}
 	// Valid integer level succeeds.
-	out, _, err := svc.ValidateMutation("V1", seatOp, map[string]any{"positionList": "front_left", "level": 2.0}, true)
+	out, _, err := svc.ValidateMutation("V1", seatOp, map[string]any{"positionList": "left_front", "level": 2.0}, true)
 	if err != nil || out.Normalized["level"] != int64(2) {
 		t.Fatalf("expected normalized int64(2), got %+v, %v", out, err)
 	}
