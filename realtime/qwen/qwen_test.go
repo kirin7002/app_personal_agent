@@ -318,3 +318,24 @@ func TestSpeakWithStyleSendsVoicePersonaAndChunksLargePCM(t *testing.T) {
 		t.Fatal("expected non-empty spoken transcript")
 	}
 }
+
+func TestConnectRejectsMismatchedSessionVoice(t *testing.T) {
+	factory := newFake(t, time.Second, func(ctx context.Context, c *websocket.Conn) {
+		if !send(t, ctx, c, "session.created", map[string]any{"session": map[string]string{"id": "mock-voice"}}) {
+			return
+		}
+		if expect(t, ctx, c, "session.update") == nil {
+			return
+		}
+		_ = send(t, ctx, c, "session.updated", map[string]any{
+			"session": map[string]string{"id": "mock-voice", "voice": "other_voice"},
+		})
+	})
+	factory.config.Voice = DefaultVoice
+
+	_, err := factory.Connect(context.Background())
+	var protoErr *ProtocolError
+	if !errors.As(err, &protoErr) || protoErr.Stage != "session.updated" || protoErr.Code != "mismatched_voice" {
+		t.Fatalf("expected mismatched_voice protocol error, got %v", err)
+	}
+}

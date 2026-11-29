@@ -176,6 +176,7 @@ type demoApp struct {
 	mcpHandler    http.Handler
 	voiceEnabled  bool
 	ttsBackend    string
+	ttsVoice      string
 }
 
 func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, error) {
@@ -436,6 +437,13 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 		_ = db.Close()
 		return nil, err
 	}
+	ttsVoice := ""
+	if qtts, ok := tts.(*qwenReadAloudTTS); ok {
+		qtts.logger = logger
+		if qwenFactory != nil {
+			ttsVoice = qwenFactory.Voice()
+		}
+	}
 
 	app := &demoApp{
 		cfg:          cfg,
@@ -456,6 +464,7 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 		sessions:     newSessionStore(),
 		voiceEnabled: voiceEnabled,
 		ttsBackend:   ttsBackend,
+		ttsVoice:     ttsVoice,
 	}
 
 	pubMux := http.NewServeMux()
@@ -573,6 +582,7 @@ func (a *demoApp) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"hermes_url":      a.cfg.HermesURL,
 		"voice_enabled":   a.voiceEnabled,
 		"tts_backend":     a.ttsBackend,
+		"tts_voice":       a.ttsVoice,
 		"sim_mode":        a.simModeLabel(),
 		"demo_vehicle":    a.cfg.DemoVehicleID,
 	})
@@ -791,6 +801,7 @@ func main() {
 		"hermes_url", cfg.HermesURL,
 		"voice_enabled", app.voiceEnabled,
 		"tts_backend", app.ttsBackend,
+		"tts_voice", app.ttsVoice,
 		"channel_mode", app.channelMode,
 		"sim_mode", app.simModeLabel(),
 		"demo_vehicle", cfg.DemoVehicleID,

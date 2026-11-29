@@ -14,6 +14,7 @@
 #   DEMO_AUTH_TOKEN     Demo Bearer token for /voice/* and car-sim (default: demo-token)
 #   SIM_MODE            Simulated vehicle mode: auto_complete|accepted_only (default: auto_complete)
 #   TTS_MODE            TTS mode: auto|say|qwen|tone (default: auto)
+#   DASHSCOPE_VOICE     Pinned Qwen Realtime voice timbre (default: longanlingxin_v3.1)
 
 set -euo pipefail
 
@@ -27,6 +28,7 @@ SQLITE_PATH="${SQLITE_PATH:-$REPO_ROOT/data/vehicle-demo.sqlite}"
 DEMO_AUTH_TOKEN="${DEMO_AUTH_TOKEN:-demo-token}"
 SIM_MODE="${SIM_MODE:-auto_complete}"
 TTS_MODE="${TTS_MODE:-auto}"
+DASHSCOPE_VOICE="${DASHSCOPE_VOICE:-longanlingxin_v3.1}"
 CATALOG_MODE="${CATALOG_MODE:-demo}"
 
 VEHICLE_MCP_SERVICE_TOKEN="${VEHICLE_MCP_SERVICE_TOKEN:-demo-mcp-service-token}"
@@ -185,6 +187,7 @@ VEHICLE_MCP_SERVICE_TOKEN="$VEHICLE_MCP_SERVICE_TOKEN" \
 DEMO_AUTH_TOKEN="$DEMO_AUTH_TOKEN" \
 SIM_MODE="$SIM_MODE" \
 TTS_MODE="$TTS_MODE" \
+DASHSCOPE_VOICE="$DASHSCOPE_VOICE" \
 CATALOG_MODE="$CATALOG_MODE" \
 "$RUNTIME_DIR/vehicle-server" > "$RUNTIME_DIR/server.log" 2>&1 &
 GO_PID=$!

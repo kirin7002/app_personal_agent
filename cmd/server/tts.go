@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -33,10 +34,11 @@ func selectLocalFallbackTTS() (contract.SpeechSynthesizer, string) {
 func selectDemoTTS(mode string, qwenFactory *qwen.Factory) (contract.SpeechSynthesizer, string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "", "auto":
-		fallback, fallbackName := selectLocalFallbackTTS()
 		if qwenFactory != nil {
-			return newQwenReadAloudTTS(qwenFactory, fallback), "qwen", nil
+			// Keep voice timbre strictly pinned to Qwen; never silently fall back to macOS Tingting.
+			return newQwenReadAloudTTS(qwenFactory, nil), "qwen", nil
 		}
+		fallback, fallbackName := selectLocalFallbackTTS()
 		return fallback, fallbackName, nil
 	case "say":
 		if _, err := exec.LookPath("say"); err != nil {
@@ -47,8 +49,7 @@ func selectDemoTTS(mode string, qwenFactory *qwen.Factory) (contract.SpeechSynth
 		if qwenFactory == nil {
 			return nil, "", errors.New("TTS_MODE=qwen requires DASHSCOPE_API_KEY")
 		}
-		fallback, _ := selectLocalFallbackTTS()
-		return newQwenReadAloudTTS(qwenFactory, fallback), "qwen", nil
+		return newQwenReadAloudTTS(qwenFactory, nil), "qwen", nil
 	case "tone":
 		return toneTTS{}, "tone", nil
 	default:
@@ -93,9 +94,11 @@ type recentSpeechEntry struct {
 }
 
 type qwenReadAloudTTS struct {
-	speak    func(context.Context, string, string, func([]byte) error) (string, error)
-	fallback contract.SpeechSynthesizer
-	now      func() time.Time
+	speak     func(context.Context, string, string, func([]byte) error) (string, error)
+	readAloud func(context.Context, string, func([]byte) error) (string, error)
+	fallback  contract.SpeechSynthesizer
+	logger    *slog.Logger
+	now       func() time.Time
 
 	mu     sync.Mutex
 	recent []recentSpeechEntry
@@ -103,9 +106,10 @@ type qwenReadAloudTTS struct {
 
 func newQwenReadAloudTTS(factory *qwen.Factory, fallback contract.SpeechSynthesizer) *qwenReadAloudTTS {
 	return &qwenReadAloudTTS{
-		speak:    factory.SpeakWithStyle,
-		fallback: fallback,
-		now:      time.Now,
+		speak:     factory.SpeakWithStyle,
+		readAloud: factory.ProbeReadAloud,
+		fallback:  fallback,
+		now:       time.Now,
 	}
 }
 
@@ -174,20 +178,55 @@ func (t *qwenReadAloudTTS) nextStyleHint(ctx context.Context, text string) strin
 }
 
 func shortSpokenText(text string) bool {
-	const maxSpokenRunes = 64
-	return strings.TrimSpace(text) != "" && utf8.RuneCountInString(text) <= maxSpokenRunes &&
-		!strings.ContainsAny(text, "\r\n{}|") && !strings.Contains(text, "```")
+	const maxSpokenRunes = 140
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.ContainsAny(trimmed, "{}|") || strings.Contains(trimmed, "```") {
+		return false
+	}
+	runes := 0
+	for _, r := range trimmed {
+		if !unicode.IsSpace(r) {
+			runes++
+		}
+	}
+	return runes > 0 && runes <= maxSpokenRunes
 }
 
 func spokenLineKey(text string) string {
-	// Ignore whitespace and trailing sentence marks while keeping conditions and numbers intact.
-	text = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
+	// Ignore whitespace and clause/quote punctuation while keeping decimal points, conditions, and numbers intact.
+	const ignoredPunct = "，,、；;：:。！？!?「」『』“”‘’\"'"
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || strings.ContainsRune(ignoredPunct, r) {
 			return -1
 		}
 		return r
 	}, text)
-	return strings.TrimRight(text, "。！？!?")
+}
+
+func collectQwenAudio(fn func(func([]byte) error) (string, error)) ([]byte, string, error) {
+	const maxAudioBytes = 24000 * 2 * 20
+	var audio []byte
+	spoken, err := fn(func(pcm []byte) error {
+		if len(audio)+len(pcm) > maxAudioBytes {
+			return errors.New("Qwen voice response is too long")
+		}
+		audio = append(audio, pcm...)
+		return nil
+	})
+	if err == nil && (len(audio) == 0 || strings.TrimSpace(spoken) == "") {
+		err = errors.New("Qwen voice response is missing audio or transcript")
+	}
+	return audio, spoken, err
+}
+
+func validateQwenSpoken(expected, spoken string, authoritative bool) error {
+	if authoritative && spokenLineKey(spoken) != spokenLineKey(expected) {
+		return errors.New("Qwen changed the authoritative speech")
+	}
+	if !authoritative && !shortSpokenText(spoken) {
+		return errors.New("Qwen voice summary is too long or structured")
+	}
+	return nil
 }
 
 func (t *qwenReadAloudTTS) Synthesize(ctx context.Context, text string, emit func([]byte) error) error {
@@ -198,23 +237,11 @@ func (t *qwenReadAloudTTS) Synthesize(ctx context.Context, text string, emit fun
 	}
 
 	// Check the transcript before playing the audio, especially for command states.
-	const maxAudioBytes = 24000 * 2 * 20
-	var audio []byte
-	spoken, err := t.speak(ctx, text, hint, func(pcm []byte) error {
-		if len(audio)+len(pcm) > maxAudioBytes {
-			return errors.New("Qwen voice response is too long")
-		}
-		audio = append(audio, pcm...)
-		return nil
+	audio, spoken, err := collectQwenAudio(func(cb func([]byte) error) (string, error) {
+		return t.speak(ctx, text, hint, cb)
 	})
-	if err == nil && (len(audio) == 0 || strings.TrimSpace(spoken) == "") {
-		err = errors.New("Qwen voice response is missing audio or transcript")
-	}
-	if err == nil && authoritative && spokenLineKey(spoken) != spokenLineKey(text) {
-		err = errors.New("Qwen changed the authoritative speech")
-	}
-	if err == nil && !authoritative && !shortSpokenText(spoken) {
-		err = errors.New("Qwen voice summary is too long or structured")
+	if err == nil {
+		err = validateQwenSpoken(text, spoken, authoritative)
 	}
 	if err == nil {
 		return emitPCMChunks(audio, 4800, emit)
@@ -222,13 +249,44 @@ func (t *qwenReadAloudTTS) Synthesize(ctx context.Context, text string, emit fun
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if t.logger != nil {
+		t.logger.Warn("qwen tts initial attempt rejected",
+			"error", err,
+			"authoritative", authoritative,
+			"spoken_runes", utf8.RuneCountInString(spoken),
+		)
+	}
+
+	retryText := text
+	if !authoritative && !shortSpokenText(text) {
+		retryText = "详细结果放在屏幕上了。"
+	}
+	if t.readAloud != nil {
+		retryAudio, retrySpoken, retryErr := collectQwenAudio(func(cb func([]byte) error) (string, error) {
+			return t.readAloud(ctx, retryText, cb)
+		})
+		if retryErr == nil {
+			retryErr = validateQwenSpoken(retryText, retrySpoken, authoritative)
+		}
+		if retryErr == nil {
+			return emitPCMChunks(retryAudio, 4800, emit)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if t.logger != nil {
+			t.logger.Warn("qwen tts same-voice retry failed",
+				"error", retryErr,
+				"authoritative", authoritative,
+				"spoken_runes", utf8.RuneCountInString(retrySpoken),
+			)
+		}
+		err = retryErr
+	}
 	if t.fallback == nil {
 		return err
 	}
-	if !authoritative && !shortSpokenText(text) {
-		text = "详细结果放在屏幕上了。"
-	}
-	return t.fallback.Synthesize(ctx, text, emit)
+	return t.fallback.Synthesize(ctx, retryText, emit)
 }
 
 // toneTTS is a cross-platform fallback emitting a soft 0.35s 440 Hz 24 kHz mono

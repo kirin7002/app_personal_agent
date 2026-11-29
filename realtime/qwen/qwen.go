@@ -27,7 +27,7 @@ const (
 		"车辆状态有依据才说，执行未确认时不能说已经办好。"
 
 	DefaultReadAloudInstructions = "你在车里把信息用自然中文说给用户听。声音柔和、有停顿，像面对面说话。\n" +
-		"默认先说用户关心的结论，必要时带一句提醒。用一到两句短话，只提相关设备、必要数字或下一步。细项留在页面，省略过程、技术字段、ID、JSON 和长清单。\n" +
+		"默认先说用户关心的结论，必要时带一句提醒。用一段连贯口语输出，不要分段换行，控制在一到两句短话，只提相关设备、必要数字或下一步。细项留在页面，省略过程、技术字段、ID、JSON 和长清单。\n" +
 		"保留决定含义的条件和不确定性，不能把受理中、失败或待确认说成已完成，也不要编造信息。\n" +
 		"如果本轮标为业务播报原句，按原句自然发声即可。用停顿和轻重传递语气，不要加开场套话或自行补充。"
 )
@@ -130,7 +130,8 @@ type event struct {
 	Transcript string          `json:"transcript"`
 	Delta      json.RawMessage `json:"delta"`
 	Session    struct {
-		ID string `json:"id"`
+		ID    string `json:"id"`
+		Voice string `json:"voice"`
 	} `json:"session"`
 	Response struct {
 		ID     string `json:"id"`
@@ -251,6 +252,10 @@ func (f *Factory) connect(ctx context.Context, instructions string) (*websocket.
 	if updated.Session.ID != "" && updated.Session.ID != created.Session.ID {
 		conn.CloseNow()
 		return nil, "", &ProtocolError{Stage: "session.updated", Code: "mismatched_session_id"}
+	}
+	if updated.Session.Voice != "" && updated.Session.Voice != voice {
+		conn.CloseNow()
+		return nil, "", &ProtocolError{Stage: "session.updated", Code: "mismatched_voice"}
 	}
 	f.stage("session.updated", started)
 	return conn, created.Session.ID, nil
