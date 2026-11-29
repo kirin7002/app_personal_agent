@@ -25,6 +25,8 @@ export HERMES_AGENT_DIR="/path/to/hermes-agent"
 2. 通过 [hermes/gateway_launcher.py](./hermes/gateway_launcher.py) 拉起隔离配置的 Hermes Gateway（端口 `8642`）；
 3. 启动内置 `ExpiryWorker` 与 `executor.Worker`（默认 `SIM_MODE=auto_complete`，模拟车辆自动执行并返回完成回执）。
 
+Hermes 同时接入百炼联网搜索 `WebSearch` 和天气 `market-cmgjmcp00074931`，使用 `DASHSCOPE_API_KEY` 鉴权。在车控页面可以问「联网搜索阿里云百炼 MCP 官方文档」或「查一下杭州现在的天气」。天气工具查询指定地点的实时天气，预报走联网搜索。 [百炼 MCP 外部调用](https://docs.bailian.console.aliyun.com/zh/model-studio/mcp-external-calls)
+
 ### 2. 文字接口体验（两轮关窗）
 
 ```bash
