@@ -36,6 +36,7 @@ import contextvars
 import functools
 import inspect
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -53,6 +54,9 @@ TRUSTED_VEHICLE_SERVERS = frozenset({"vehicle"})
 SHORT_CIRCUIT_TOOLS = frozenset({"dispatch_vehicle_command", "dispatch_vehicle_batch"})
 SHORT_CIRCUIT_FINAL_RESPONSE = "正在处理车辆指令。"
 SHORT_CIRCUIT_EXIT_REASON = "text_response(vehicle_short_circuit)"
+
+HISTORY_MAX_TURNS_ENV = "VEHICLE_HISTORY_MAX_TURNS"
+DEFAULT_HISTORY_MAX_TURNS = 10
 
 TARGET_HERMES_COMMIT = "72c88037"
 
@@ -632,6 +636,98 @@ def _patch_mcp_http_transport() -> None:
     transport_mod._vehicle_turn_binding_patched = True
 
 
+def get_history_max_turns() -> int:
+    """Return max recent historical user turns kept in LLM context (default 10; 0 disables)."""
+    raw = (os.environ.get(HISTORY_MAX_TURNS_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_HISTORY_MAX_TURNS
+    try:
+        parsed = int(raw)
+        return parsed if parsed >= 0 else DEFAULT_HISTORY_MAX_TURNS
+    except ValueError:
+        return DEFAULT_HISTORY_MAX_TURNS
+
+
+def _is_real_user_turn_start(msg: Any) -> bool:
+    """True when msg marks the beginning of a user turn (excluding Anthropic tool_result blocks)."""
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if isinstance(content, list) and content:
+        if all(isinstance(part, dict) and part.get("type") == "tool_result" for part in content):
+            return False
+    return True
+
+
+def trim_conversation_history_to_recent_turns(
+    history: Optional[list[dict[str, Any]]],
+    max_turns: Optional[int] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """Slice conversation_history to at most the latest ``max_turns`` user turns.
+
+    Preserves exact dict object identities (no deep copy) so Hermes SessionDB's
+    ``id(msg) in history_ids`` deduplication never re-persists trimmed history rows,
+    and always cuts strictly on a real ``role == 'user'`` turn boundary so tool-call
+    sequences (assistant(tool_calls) -> tool -> assistant) are never split.
+    """
+    if history is None or not isinstance(history, list) or not history:
+        return history
+    limit = get_history_max_turns() if max_turns is None else max_turns
+    if limit <= 0:
+        return history
+
+    turn_starts = [idx for idx, msg in enumerate(history) if _is_real_user_turn_start(msg)]
+    if not turn_starts:
+        return []
+    start_idx = turn_starts[-limit] if len(turn_starts) > limit else turn_starts[0]
+    if start_idx == 0:
+        return history
+    return history[start_idx:]
+
+
+def _patch_conversation_history_window() -> None:
+    """Keep only the latest N turns (default 10) in LLM context for vehicle sessions."""
+    from agent import conversation_loop as loop_mod
+
+    if getattr(loop_mod, "_vehicle_history_window_patched", False):
+        return
+
+    orig_run_conversation = loop_mod.run_conversation
+
+    @functools.wraps(orig_run_conversation)
+    def wrapped_run_conversation(agent, *args, **kwargs):
+        meta = lookup_turn_metadata()
+        session_id = str(getattr(agent, "session_id", "") or "")
+        is_vehicle_turn = (meta is not None and meta.valid()) or session_id.startswith("vehicle-")
+        if is_vehicle_turn:
+            if "conversation_history" in kwargs and kwargs["conversation_history"] is not None:
+                orig_hist = kwargs["conversation_history"]
+                trimmed = trim_conversation_history_to_recent_turns(orig_hist)
+                if trimmed is not orig_hist and isinstance(orig_hist, list) and isinstance(trimmed, list):
+                    logger.info(
+                        "Trimmed vehicle conversation_history from %d to %d messages (max_turns=%d)",
+                        len(orig_hist),
+                        len(trimmed),
+                        get_history_max_turns(),
+                    )
+                kwargs["conversation_history"] = trimmed
+            elif len(args) >= 3 and args[2] is not None:
+                orig_hist = args[2]
+                trimmed = trim_conversation_history_to_recent_turns(orig_hist)
+                if trimmed is not orig_hist and isinstance(orig_hist, list) and isinstance(trimmed, list):
+                    logger.info(
+                        "Trimmed vehicle conversation_history from %d to %d messages (max_turns=%d)",
+                        len(orig_hist),
+                        len(trimmed),
+                        get_history_max_turns(),
+                    )
+                args = (*args[:2], trimmed, *args[3:])
+        return orig_run_conversation(agent, *args, **kwargs)
+
+    loop_mod.run_conversation = wrapped_run_conversation
+    loop_mod._vehicle_history_window_patched = True
+
+
 def _patch_turn_tool_round() -> None:
     """Short-circuit the conversation loop cleanly after a verified vehicle dispatch round."""
     from agent import conversation_loop as loop_mod
@@ -674,6 +770,7 @@ def install() -> bool:
         _patch_mcp_loop()
         _patch_mcp_handlers()
         _patch_mcp_http_transport()
+        _patch_conversation_history_window()
         _patch_turn_tool_round()
         _INSTALLED = True
         logger.info("Installed vehicle trusted turn-binding & short-circuit adapter for Hermes %s", TARGET_HERMES_COMMIT)

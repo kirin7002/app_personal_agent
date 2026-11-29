@@ -240,6 +240,43 @@ class TurnBindingAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(verdict_err.action, "continue")
 
+    def test_trim_conversation_history_to_recent_10_turns_preserves_tool_groups_and_identity(self) -> None:
+        # Build 15 turns mixing plain turns and tool-calling turns (user -> assistant(tool) -> tool -> assistant).
+        history: list[dict] = []
+        for i in range(1, 16):
+            history.append({"role": "user", "content": f"第{i}轮指令"})
+            if i % 2 == 0:
+                history.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"tc_{i}"}]})
+                history.append({"role": "tool", "tool_call_id": f"tc_{i}", "content": '{"status":"pending_dispatch"}'})
+                history.append({"role": "assistant", "content": "正在处理车辆指令。"})
+            else:
+                history.append({"role": "assistant", "content": f"第{i}轮回复"})
+
+        trimmed = adapter.trim_conversation_history_to_recent_turns(history, max_turns=10)
+        assert trimmed is not None
+        # Must start cleanly on Turn 6 (turns 6..15 = exactly 10 turns).
+        self.assertEqual(trimmed[0]["role"], "user")
+        self.assertEqual(trimmed[0]["content"], "第6轮指令")
+        self.assertEqual(trimmed[-1]["content"], "第15轮回复")
+        user_turns = [m["content"] for m in trimmed if m.get("role") == "user"]
+        self.assertEqual(user_turns, [f"第{i}轮指令" for i in range(6, 16)])
+
+        # Exact object identity preserved so Hermes SessionDB dedup does not re-persist kept rows.
+        self.assertIs(trimmed[0], history[history.index(trimmed[0])])
+        self.assertIs(trimmed[-1], history[-1])
+
+        # <=10 turns returns exact same list untouched.
+        short = history[:6]
+        self.assertIs(adapter.trim_conversation_history_to_recent_turns(short, max_turns=10), short)
+
+        # Leading orphaned tool/assistant messages are stripped even when turn count <= max_turns.
+        orphaned = [{"role": "tool", "content": "orphan"}, {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}]
+        cleaned = adapter.trim_conversation_history_to_recent_turns(orphaned, max_turns=10)
+        self.assertEqual(cleaned, orphaned[1:])
+
+        # max_turns=0 disables trimming.
+        self.assertIs(adapter.trim_conversation_history_to_recent_turns(history, max_turns=0), history)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -259,7 +259,7 @@ func (s *Service) register(ctx context.Context, turn contract.VehicleTurn) (Reco
 		},
 		Payload: runs.StartRequest{
 			SessionID: hermesSession, Input: turn.FinalTranscript.Text,
-			Instructions: s.Instructions + "\nAnswer questions about capability availability directly from vehicle_capability_overview. candidate_tools and capability searches are query-specific matches for tool selection and parameter lookup. Continue a task only when uniquely matched; ask for a clarification otherwise. Only the vehicle result event confirms completion.\n" + string(instructions),
+			Instructions: s.Instructions + "\nWhen the user asks what capabilities or vehicle controls you support, answer directly and completely from vehicle_capability_overview WITHOUT calling search_vehicle_capabilities, and never infer unsupported features from candidate_tools. candidate_tools and search_vehicle_capabilities are only for looking up parameter schemas for a specific action. Continue a task only when uniquely matched; ask for a clarification otherwise. Only the vehicle result event confirms completion.\n" + string(instructions),
 		},
 		IdempotencyKey: rand.Text(),
 	}

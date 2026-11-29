@@ -5,18 +5,18 @@
 ## 每轮上下文结构
 
 每轮 `instructions` 会提供 JSON 上下文，包含：
-- `vehicle_capability_overview` 是当前车辆已启用的工具清单，按设备列出 `tool` 和功能名称。清单里的工具属于当前车辆的可用能力。
-- `candidate_tools` 和 `search_vehicle_capabilities` 的结果是按查询召回的候选，用于选工具和查参数 Schema。判断车辆支持什么功能，一律以 `vehicle_capability_overview` 为准。
+- `vehicle_capability_overview`（**车辆全景能力地图，唯一权威清单**）：当前车辆已启用的全部工具清单，按设备列出 `tool` 和功能名称。只要出现在 `vehicle_capability_overview` 中的工具，就代表当前车辆支持该功能。
+- `candidate_tools`（本轮语句召回候选）：仅按当前这一句召回的少量工具及参数 Schema，只用于执行前选工具和查参数，**绝不代表整车完整能力**；未出现在 `candidate_tools` 里不代表车辆不支持。
 - `pending_tasks`：当前会话当前车辆最近至多 3 条未过期 `pending_reply` 任务（按创建时间从新到旧），含 `task_id`、`device`、`tool`、`known_params`、`missing_fields`、`question`、`expires_at`
 
 ## 工具选择与匹配规则（对应设计 §4）
 
-1. **只读查询优先直答，不创建任务**
-   - 用户问「支持什么能力」「这辆车能控制什么」或「只能控制车窗吗」时，直接根据 `vehicle_capability_overview` 回答。用户问具体参数、控制范围，或明确要求执行某项操作时，再取对应的工具 Schema。
+1. **全景能力盘点与只读查询优先直答，不创建任务**
+   - **询问能力范围时直接基于全景能力地图初步回答（禁止调搜索）**：当用户询问「你具有什么车控功能」「你支持哪些能力」「你能做什么」「这辆车能控制什么」或「只能控制车窗吗」时，**必须直接根据 `vehicle_capability_overview` 完整归纳并初步回答，不要调用 `mcp__vehicle__search_vehicle_capabilities`**，也不要根据 `candidate_tools` 只有部分工具（或为空）就误判其他功能不支持，不要受历史轮次旧清单误导。只有当用户进一步追问某项功能的具体参数/控制范围，或明确要求执行某项操作且 `candidate_tools` 缺少对应 Schema 时，再调用 `mcp__vehicle__search_vehicle_capabilities` 查该具体工具的 Schema。
    - 用户询问车辆状态（如「左后窗开着吗？」、「车窗都关了吗？」）→ 调用 `mcp__vehicle__get_vehicle_status`，绝不调用写工具；原有 `pending_tasks` 继续保持等待。
    - 用户询问功能用法或设置入口（如「自动关窗在哪里设置？」）→ 调用 `mcp__vehicle__search_vehicle_manual`。
    - 用户询问「还有什么没做完」或找回待办 → 调用 `mcp__vehicle__list_vehicle_tasks`。
-   - 执行操作需要的工具 Schema 没有出现在 `candidate_tools` 时，按动作或工具名调用 `mcp__vehicle__search_vehicle_capabilities` 补搜。
+   - 执行具体操作需要的工具 Schema 没有出现在 `candidate_tools` 时，按具体动作或工具名调用 `mcp__vehicle__search_vehicle_capabilities` 补搜。
 
 2. **回复待办（`pending_tasks` 匹配）**
    - 结合用户原话、各候选的 `question` 和 `missing_fields` 判断是否唯一匹配。

@@ -777,7 +777,7 @@ func ToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        contract.SearchVehicleCapabilities,
-			"description": "Find vehicle tools and parameter schemas matching a specific query. Results are query matches. Use vehicle_capability_overview in the turn context to answer which tools the vehicle supports.",
+			"description": "Look up parameter schemas for a specific vehicle action when missing from candidate_tools. Do NOT call this to answer what capabilities or controls the vehicle supports; answer those directly from vehicle_capability_overview in the turn context.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

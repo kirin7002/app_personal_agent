@@ -140,6 +140,13 @@ var (
 		'些': true, '哈': true, '嗯': true, '哦': true,
 	}
 
+	// Generic meta-question bigrams ignored during BM25 tokenization so capability
+	// overview questions ("你现在支持哪些功能") do not falsely match a single tool
+	// whose description happens to contain "支持" or "功能".
+	cjkStopBigrams = map[string]bool{
+		"支持": true, "功能": true, "能力": true, "哪些": true, "什么": true, "具有": true,
+	}
+
 	clauseSplitRe = regexp.MustCompile(`[。！？!?;；,，]+|同时|顺便|另外|再把|并且|还有|然后把|以及`)
 
 	queryIntentMarkers = []string{
@@ -251,7 +258,10 @@ func tokenize(text string) []string {
 			if i+1 < n {
 				r2 := cjkRunes[i+1]
 				if !cjkStopUnigrams[r] || !cjkStopUnigrams[r2] {
-					tokens = append(tokens, string([]rune{r, r2}))
+					bg := string([]rune{r, r2})
+					if !cjkStopBigrams[bg] {
+						tokens = append(tokens, bg)
+					}
 				}
 			}
 			if i+2 < n {

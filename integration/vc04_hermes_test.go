@@ -232,6 +232,7 @@ type countableAnthropicMock struct {
 	totalCalls      int
 	callsByUserText map[string]int
 	requestLog      []string
+	lastUserHistory []string
 	seq             atomic.Uint64
 	planForUser     func(userText string, hasToolResult bool) mockModelPlan
 }
@@ -261,6 +262,12 @@ func (m *countableAnthropicMock) RequestLog() []string {
 	return append([]string(nil), m.requestLog...)
 }
 
+func (m *countableAnthropicMock) LastUserHistory() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.lastUserHistory...)
+}
+
 func (m *countableAnthropicMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/messages") {
 		http.NotFound(w, r)
@@ -286,6 +293,7 @@ func (m *countableAnthropicMock) ServeHTTP(w http.ResponseWriter, r *http.Reques
 
 	userText := ""
 	hasToolResult := false
+	var userHistory []string
 	for idx, msg := range req.Messages {
 		if msg.Role != "user" {
 			continue
@@ -295,6 +303,7 @@ func (m *countableAnthropicMock) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		case string:
 			if strings.TrimSpace(c) != "" {
 				userText = strings.TrimSpace(c)
+				userHistory = append(userHistory, userText)
 			}
 		case []any:
 			for _, part := range c {
@@ -306,6 +315,7 @@ func (m *countableAnthropicMock) ServeHTTP(w http.ResponseWriter, r *http.Reques
 				case "text":
 					if s, ok := pm["text"].(string); ok && strings.TrimSpace(s) != "" {
 						userText = strings.TrimSpace(s)
+						userHistory = append(userHistory, userText)
 					}
 				case "tool_result":
 					if isLast {
@@ -319,6 +329,7 @@ func (m *countableAnthropicMock) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	m.mu.Lock()
 	m.totalCalls++
 	m.callsByUserText[userText]++
+	m.lastUserHistory = userHistory
 	m.requestLog = append(m.requestLog, fmt.Sprintf("#%d msgs=%d hasToolResult=%v user=%q", m.totalCalls, len(req.Messages), hasToolResult, userText))
 	m.mu.Unlock()
 
@@ -848,4 +859,76 @@ func TestVC04LiveBailianModelSingleInference(t *testing.T) {
 
 	// Keep unused bytes import satisfied if refactored later.
 	_ = bytes.NewReader
+}
+
+func TestVC04HistoryWindowLimitedToRecent10Turns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	cat, err := catalog.NewBasicControlService(catalog.NewMemoryTelemetry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnStore := turns.NewMemoryStore()
+	taskStore := tasks.NewMemoryStore(tasks.NewCatalogValidator(cat))
+	mcpToken := "vc04-hist-mcp-secret"
+	mcpSrv := httptest.NewServer(mcp.NewServer(mcp.Config{
+		ServiceToken: mcpToken,
+		RequireMeta:  true,
+		Turns:        turnStore,
+		Tasks:        taskStore,
+		Catalog:      cat,
+	}))
+	defer mcpSrv.Close()
+
+	mockModel := newCountableAnthropicMock(func(userText string, hasToolResult bool) mockModelPlan {
+		return mockModelPlan{ReplyText: "收到：" + userText}
+	})
+	modelSrv := httptest.NewServer(mockModel)
+	defer modelSrv.Close()
+
+	hermesClient, _ := startPinnedHermesWithProvider(t, ctx, hermesRuntimeOptions{
+		MCPURL:      mcpSrv.URL,
+		MCPToken:    mcpToken,
+		ProviderAPI: modelSrv.URL,
+		ModelName:   "mock-vehicle-model",
+	})
+
+	turnSvc := &turns.Service{
+		Store:          turnStore,
+		Pending:        taskStore,
+		Capabilities:   cat,
+		Progress:       taskStore,
+		Runs:           hermesClient,
+		Instructions:   "vehicle history window test",
+		RetryAdmission: true,
+	}
+
+	scope := contract.Scope{UserID: "U-HIST", SessionID: "S-HIST-10", VehicleID: "VCL_HIST"}
+	for i := 1; i <= 12; i++ {
+		text := fmt.Sprintf("测试第%d轮对话", i)
+		_, err := turnSvc.HandleVehicleTurn(ctx, contract.VehicleTurn{
+			Scope:           scope,
+			VoiceTurnID:     fmt.Sprintf("VT-HIST-%d", i),
+			RequestID:       fmt.Sprintf("REQ-HIST-%d", i),
+			FinalTranscript: contract.FinalTranscript{ProviderSessionID: "QH", InputItemID: fmt.Sprintf("IH-%d", i), Text: text},
+		})
+		if err != nil {
+			t.Fatalf("turn %d failed: %v", i, err)
+		}
+	}
+
+	// On turn 12, the model must receive at most 10 historical turns (turns 2..11) + current turn 12 = 11 user messages.
+	gotUsers := mockModel.LastUserHistory()
+	if len(gotUsers) != 11 {
+		t.Fatalf("expected 10 historical turns + 1 current turn (11 user messages), got %d: %v", len(gotUsers), gotUsers)
+	}
+	if !strings.Contains(gotUsers[0], "测试第2轮对话") {
+		t.Fatalf("expected oldest retained historical turn to be turn 2 (turn 1 trimmed), got first=%q all=%v", gotUsers[0], gotUsers)
+	}
+	if !strings.Contains(gotUsers[len(gotUsers)-1], "测试第12轮对话") {
+		t.Fatalf("expected current turn to be turn 12, got last=%q", gotUsers[len(gotUsers)-1])
+	}
+	t.Logf("Real Hermes 72c88037 10-turn sliding window verified: turn 12 sent %d user turns (first=%q, last=%q)",
+		len(gotUsers), gotUsers[0], gotUsers[len(gotUsers)-1])
 }

@@ -187,13 +187,16 @@ func TestVC01BasicControlRecallAccuracyAliasFastPathAndLatency(t *testing.T) {
 		t.Fatalf("expected ambiguous utterance to use BM25 with >=2 candidates within schema budget, got caps=%v trace=%+v", capToolNames(ambCaps), ambTrace)
 	}
 
-	// Unrelated chitchat returns empty candidates.
-	emptyCaps, emptyTrace, err := svc.FindCapabilitiesWithTrace(ctx, scope, "今天天气真不错给我讲个笑话")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(emptyCaps) != 0 || emptyTrace.MatchSource != "empty" {
-		t.Fatalf("expected empty recall for chitchat, got %v trace=%+v", capToolNames(emptyCaps), emptyTrace)
+	// Unrelated chitchat and generic capability-overview questions return empty candidate_tools
+	// (overview questions are answered directly from vehicle_capability_overview).
+	for _, q := range []string{"今天天气真不错给我讲个笑话", "你现在支持哪些功能？", "你具有什么车控功能"} {
+		emptyCaps, emptyTrace, err := svc.FindCapabilitiesWithTrace(ctx, scope, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(emptyCaps) != 0 || emptyTrace.MatchSource != "empty" {
+			t.Fatalf("expected empty recall for %q, got %v trace=%+v", q, capToolNames(emptyCaps), emptyTrace)
+		}
 	}
 
 	// Measure P50/P95/P99 latency across 500 fixed-sample queries on the 19-tool basic catalog.
