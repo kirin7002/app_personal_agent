@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -280,6 +282,31 @@ func (s *Service) ConfirmCommandEffect(
 				},
 			},
 		}
+	case contract.Operation{Device: "hvac", Tool: "ac_ctrl"}:
+		targetPower, _ := outcome.Normalized["power"].(string)
+		if targetPower != "" {
+			expected = append(expected, expectation{
+				signal: "hvac.power",
+				check:  func(v any) bool { return v == targetPower },
+			})
+		}
+		if rawTemp, ok := outcome.Normalized["temperature"]; ok && rawTemp != nil {
+			if targetTemp, okT := parseTelemetryFloat(rawTemp); okT {
+				expected = append(expected, expectation{
+					signal: "hvac.temperature_c",
+					check: func(v any) bool {
+						got, ok := parseTelemetryFloat(v)
+						return ok && math.Abs(got-targetTemp) < 0.05
+					},
+				})
+			}
+		}
+	case contract.Operation{Device: "window", Tool: "car_window_ctrl"}:
+		targetPct, _ := outcome.Normalized["open_pct"].(string)
+		expected = []expectation{{
+			signal: "window.open_pct",
+			check:  func(v any) bool { return fmt.Sprintf("%v", v) == targetPct },
+		}}
 	default:
 		return ConfirmationResult{}, &contract.BusinessError{
 			Code:    contract.CapabilityUnavailable,
@@ -326,4 +353,15 @@ func (s *Service) ConfirmCommandEffect(
 		Reason:    "target telemetry confirmed",
 		Signals:   signals,
 	}, nil
+}
+
+func parseTelemetryFloat(v any) (float64, bool) {
+	if f, ok := toFloat64(v); ok {
+		return f, true
+	}
+	if s, ok := v.(string); ok {
+		f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		return f, err == nil
+	}
+	return 0, false
 }

@@ -187,5 +187,66 @@ func (s *SimulatedChannel) applyTelemetryLocked(cmd contract.VehicleCommand, sam
 		if temp, ok := cmd.Params["temperature_c"]; ok && temp != nil {
 			s.Telemetry.Set(cmd.Scope.VehicleID, "hvac.temperature_c", temp, sampledAt)
 		}
+	case contract.Operation{Device: "hvac", Tool: "ac_ctrl"}:
+		if power, ok := cmd.Params["power"].(string); ok && power != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "hvac.power", power, sampledAt)
+		}
+		if temp, ok := cmd.Params["temperature"]; ok && temp != nil {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "hvac.temperature_c", temp, sampledAt)
+		}
+		if wind, ok := cmd.Params["wind_level"]; ok && wind != nil {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "hvac.wind_level", wind, sampledAt)
+		}
+	case contract.Operation{Device: "window", Tool: "car_window_ctrl"}:
+		if pct, ok := cmd.Params["open_pct"].(string); ok && pct != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "window.open_pct", pct, sampledAt)
+			winState := "open"
+			if pct == "0" {
+				winState = "closed"
+			}
+			for _, pos := range catalog.WindowPositions {
+				s.Telemetry.Set(cmd.Scope.VehicleID, "window."+pos, winState, sampledAt)
+			}
+		}
+	case contract.Operation{Device: "lock", Tool: "car_lock_ctrl"}:
+		if op, ok := cmd.Params["operate"].(string); ok && op != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "lock.state", op, sampledAt)
+		}
+	case contract.Operation{Device: "sunroof", Tool: "sunroof_ctrl"}:
+		if op, ok := cmd.Params["operate"].(string); ok && op != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "sunroof.state", op, sampledAt)
+		}
+	case contract.Operation{Device: "sunshade", Tool: "sunshade_ctrl"}:
+		if op, ok := cmd.Params["operate"].(string); ok && op != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "sunshade.state", op, sampledAt)
+		}
+	case contract.Operation{Device: "trunk", Tool: "trunk_ctrl"}:
+		if op, ok := cmd.Params["operate"].(string); ok && op != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "trunk.state", op, sampledAt)
+		}
+	case contract.Operation{Device: "trunk", Tool: "front_trunk_ctrl"}:
+		if op, ok := cmd.Params["operate"].(string); ok && op != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "front_trunk.state", op, sampledAt)
+		}
+	case contract.Operation{Device: "battery", Tool: "bat_heat_ctrl"}:
+		if op, ok := cmd.Params["operate"].(string); ok && op != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "battery.heat", op, sampledAt)
+		}
+	case contract.Operation{Device: "charging", Tool: "charge_start_stop_ctrl"}:
+		if op, ok := cmd.Params["operate"].(string); ok && op != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "charging.state", op, sampledAt)
+		}
+	case contract.Operation{Device: "charging", Tool: "healthy_charge_ctrl"}:
+		if op, ok := cmd.Params["operate"].(string); ok && op != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "charging.healthy", op, sampledAt)
+		}
+	case contract.Operation{Device: "steering_wheel", Tool: "steer_wheel_heat_ctrl"}:
+		if p, ok := cmd.Params["power"].(string); ok && p != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "steering_wheel.heat", p, sampledAt)
+		}
+	case contract.Operation{Device: "mirror", Tool: "mirror_heat_ctrl"}:
+		if p, ok := cmd.Params["power"].(string); ok && p != "" {
+			s.Telemetry.Set(cmd.Scope.VehicleID, "mirror.heat", p, sampledAt)
+		}
 	}
 }

@@ -68,6 +68,7 @@ type Worker struct {
 	mu            sync.Mutex
 	cmdByDownstrm map[string]string
 	lateEvidence  []LateEvidence
+	wakeCh        chan struct{}
 }
 
 func NewWorker(workerID string, store tasks.Store, cat *catalog.Service, ch VehicleChannel) *Worker {
@@ -91,6 +92,18 @@ func NewWorker(workerID string, store tasks.Store, cat *catalog.Service, ch Vehi
 		ConfirmTimeout:  confirmTimeout,
 		ReconcileWindow: reconcileWindow,
 		cmdByDownstrm:   make(map[string]string),
+		wakeCh:          make(chan struct{}, 1),
+	}
+}
+
+// Notify wakes a running Worker immediately instead of waiting for PollInterval.
+func (w *Worker) Notify() {
+	if w == nil || w.wakeCh == nil {
+		return
+	}
+	select {
+	case w.wakeCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -127,6 +140,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-w.wakeCh:
 		case <-ticker.C:
 		}
 	}
@@ -585,20 +599,59 @@ func (w *Worker) lookupByDownstreamID(downstreamID string) string {
 	return w.cmdByDownstrm[downstreamID]
 }
 
-// FeedbackText renders static Chinese speech feedback aligned with H08's result announcements.
+// FeedbackText renders static Chinese speech feedback aligned with H08/VC05 result announcements.
 func FeedbackText(ev contract.VehicleResultEvent) string {
 	switch ev.Status {
 	case contract.Completed:
-		switch ev.Operation {
-		case contract.Operation{Device: "window", Tool: "close"}:
-			return "车窗已关闭。"
-		case contract.Operation{Device: "window", Tool: "open"}:
-			return "车窗已打开。"
-		case contract.Operation{Device: "hvac", Tool: "set_climate"}, contract.Operation{Device: "hvac", Tool: "set_temperature"}:
+		switch ev.Operation.Tool {
+		case "close":
+			if ev.Operation.Device == "window" {
+				return "车窗已关闭。"
+			}
+		case "open":
+			if ev.Operation.Device == "window" {
+				return "车窗已打开。"
+			}
+		case "set_climate", "set_temperature", "ac_ctrl":
 			return "空调已调整完成。"
-		default:
-			return "车辆指令已完成。"
+		case "car_window_ctrl":
+			return "车窗已调整完成。"
+		case "seat_heat_ctrl":
+			return "座椅加热已设置完成。"
+		case "seat_vent_ctrl":
+			return "座椅通风已设置完成。"
+		case "row23_mode_ctrl":
+			return "后排座椅模式已调整完成。"
+		case "car_lock_ctrl":
+			return "车锁已操作完成。"
+		case "sliding_door_ctrl":
+			return "侧滑门已操作完成。"
+		case "front_trunk_ctrl":
+			return "前备箱已操作完成。"
+		case "trunk_ctrl":
+			return "后备箱已操作完成。"
+		case "sunroof_ctrl":
+			return "天窗已调整完成。"
+		case "sunshade_ctrl":
+			return "遮阳帘已调整完成。"
+		case "steer_wheel_heat_ctrl":
+			return "方向盘加热已设置完成。"
+		case "mirror_heat_ctrl":
+			return "后视镜加热已设置完成。"
+		case "bat_heat_ctrl":
+			return "电池加热已设置完成。"
+		case "charge_start_stop_ctrl":
+			return "充电状态已切换完成。"
+		case "charger_unlock_ctrl":
+			return "充电枪已解锁。"
+		case "healthy_charge_ctrl":
+			return "健康充电设置已完成。"
+		case "horn_honk_ctrl":
+			return "鸣笛寻车已执行完成。"
+		case "navi_ctrl":
+			return "导航已下发到车机。"
 		}
+		return "车辆指令已完成。"
 	case contract.Failed:
 		return "车辆指令执行失败，请稍后重试。"
 	case contract.ResultUnknown:
