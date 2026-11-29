@@ -560,8 +560,8 @@ func TestVC05JointEndToEndAcceptance(t *testing.T) {
 		t.Fatalf("S1 expected 1 Hermes model call, got %d", got)
 	}
 	recsAfterS1 := tts.Records()
-	if len(recsAfterS1) != 2 || recsAfterS1[0].Text != "指令已下发。" || recsAfterS1[1].Text != "空调已调整完成。" {
-		t.Fatalf("S1 expected 2 S2S playbacks [指令已下发。, 空调已调整完成。], got %+v", recsAfterS1)
+	if len(recsAfterS1) != 2 || recsAfterS1[0].Text != "正在处理，稍等一下。" || recsAfterS1[1].Text != "空调调好了。" {
+		t.Fatalf("S1 expected concise progress and completion announcements, got %+v", recsAfterS1)
 	}
 
 	// Collect S1 segmented latencies from TurnEvents & executor stage.
@@ -642,7 +642,7 @@ func TestVC05JointEndToEndAcceptance(t *testing.T) {
 	_ = wsjson.Write(ctx, conn, contract.CarFrame{Type: contract.PlaybackAck, PlaybackID: pbRes3.PlaybackID, PlaybackGeneration: pbRes3.PlaybackGeneration})
 
 	recsAfterS3 := tts.Records()[s3CountBefore:]
-	if len(recsAfterS3) != 2 || recsAfterS3[1].Text != "车辆未能执行这条指令。" {
+	if len(recsAfterS3) != 2 || recsAfterS3[1].Text != "这次没操作成功。" {
 		t.Fatalf("S3 expected failure playback, got %+v", recsAfterS3)
 	}
 	t.Logf("VC05 S3 (Failure Receipt) metrics: hermes_model_calls=%d s2s_playbacks=%d command_id=%s event_id=%s status=%s",
@@ -672,7 +672,7 @@ func TestVC05JointEndToEndAcceptance(t *testing.T) {
 	_ = wsjson.Write(ctx, conn, contract.CarFrame{Type: contract.PlaybackAck, PlaybackID: pbRes4.PlaybackID, PlaybackGeneration: pbRes4.PlaybackGeneration})
 
 	recsAfterS4 := tts.Records()[s4CountBefore:]
-	if len(recsAfterS4) != 2 || recsAfterS4[1].Text != "车辆执行结果暂未确认。" {
+	if len(recsAfterS4) != 2 || recsAfterS4[1].Text != "车上还没确认结果。" {
 		t.Fatalf("S4 expected result_unknown playback, got %+v", recsAfterS4)
 	}
 	t.Logf("VC05 S4 (Timeout result_unknown) metrics: hermes_model_calls=%d s2s_playbacks=%d command_id=%s event_id=%s status=%s",
@@ -715,7 +715,7 @@ func TestVC05JointEndToEndAcceptance(t *testing.T) {
 
 	recsAfterS6 := tts.Records()[s6CountBefore:]
 	if len(recsAfterS6) != 2 || recsAfterS6[1].Text != "后备箱已操作完成。" {
-		t.Fatalf("S6 reconnect expected [指令已下发。, 后备箱已操作完成。], got %+v", recsAfterS6)
+		t.Fatalf("S6 reconnect expected a progress announcement and then the trunk result, got %+v", recsAfterS6)
 	}
 
 	// Reconnect #2: already-settled result MUST NOT replay audio!

@@ -179,6 +179,6 @@ func (c *connection) startResultFeedback(ctx context.Context, since time.Time, i
 	}
 	c.startPlaybackWithMeta(id, "", requestID, taskID, commandID, members...)
 	j := c.newJob("result", capture{requestID: requestID})
-	go c.synthesize(j, text)
+	go c.synthesize(j, text, true)
 	return true
 }

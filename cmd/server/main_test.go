@@ -718,7 +718,7 @@ func TestWebDemoCookieSessionAPIStateCapabilitiesAndStaticHosting(t *testing.T) 
 	sseCancel()
 }
 
-func TestSelectDemoTTSPrefersQwenAndEscalatesRepeatHint(t *testing.T) {
+func TestSelectDemoTTSPrefersQwenAndUsesConversationalHints(t *testing.T) {
 	factory, err := qwen.New(qwen.Config{APIKey: "mock-key"})
 	if err != nil {
 		t.Fatalf("qwen.New: %v", err)
@@ -739,33 +739,33 @@ func TestSelectDemoTTSPrefersQwenAndEscalatesRepeatHint(t *testing.T) {
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	qtts.now = func() time.Time { return now }
 
-	// 1. Normal polite turn -> calm & warm, explicitly NOT impatient.
+	// Start naturally and get to the point.
 	ctxPolite := contract.WithUserUtterance(context.Background(), "帮我把车窗开一下")
 	h1 := qtts.nextStyleHint(ctxPolite, "要打开哪扇车窗？")
-	if !strings.Contains(h1, "普通正常对话") || !strings.Contains(h1, "不要表现不耐烦") {
+	if !strings.Contains(h1, "正常交流") || !strings.Contains(h1, "直接说重点") {
 		t.Fatalf("expected calm normal turn hint on first call, got %q", h1)
 	}
 
-	// 2. Repeated same question -> subtle impatience escalated.
+	// Handle repetition as a continuation of the conversation.
 	now = now.Add(15 * time.Second)
 	h2 := qtts.nextStyleHint(ctxPolite, "要打开哪扇车窗？")
-	if !strings.Contains(h2, "反复触发") || !strings.Contains(h2, "第 2 次") {
-		t.Fatalf("expected escalated repeat hint on duplicate call, got %q", h2)
+	if !strings.Contains(h2, "接着上句话说") {
+		t.Fatalf("expected a conversational continuation hint on duplicate call, got %q", h2)
 	}
 
-	// 3. Pushy/impatient user tone -> triggers tone-aware subtle impatience.
+	// A rushed request gets a short, calm progress update.
 	now = now.Add(15 * time.Second)
 	ctxPushy := contract.WithUserUtterance(context.Background(), "快点把空调打开，怎么这么慢")
 	h3 := qtts.nextStyleHint(ctxPushy, "空调要调到几度？")
-	if !strings.Contains(h3, "催促或不太客气") {
-		t.Fatalf("expected pushy-tone hint, got %q", h3)
+	if !strings.Contains(h3, "有点着急") || !strings.Contains(h3, "语气温和") {
+		t.Fatalf("expected calm, direct tone for a rushed user, got %q", h3)
 	}
 
-	// 4. 4th consecutive turn in short window -> mild back-and-forth fatigue cue.
+	// Several different turns can continue in the normal tone.
 	now = now.Add(15 * time.Second)
 	h4 := qtts.nextStyleHint(ctxPolite, "车辆已确认执行完成。")
-	if !strings.Contains(h4, "连续来回沟通了 4 轮") {
-		t.Fatalf("expected multi-turn hint on 4th consecutive call, got %q", h4)
+	if !strings.Contains(h4, "正常交流") {
+		t.Fatalf("expected normal tone after unrelated turns, got %q", h4)
 	}
 
 	// Verify auto mode falls back locally when qwenFactory is nil.
