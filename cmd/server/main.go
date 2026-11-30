@@ -59,6 +59,7 @@ type config struct {
 	BusinessDeviceKey   string
 	ReceiptWebhookToken string
 	SimMode             string
+	SimResponseDelay    bool
 	TTSMode          string
 	DashScopeAPIKey  string
 	DashScopeRegion  string
@@ -116,6 +117,7 @@ func parseConfig() config {
 	flag.StringVar(&cfg.BusinessDeviceKey, "business-device-key", strings.TrimSpace(os.Getenv("BUSINESS_DEVICE_KEY")), "Optional trusted vehicle deviceKey injected server-side into downstream business MCP calls")
 	flag.StringVar(&cfg.ReceiptWebhookToken, "receipt-webhook-token", strings.TrimSpace(os.Getenv("VEHICLE_RECEIPT_TOKEN")), "Optional Bearer token protecting POST /vehicle/receipt")
 	flag.StringVar(&cfg.SimMode, "sim-mode", envOr("SIM_MODE", string(executor.SimAutoComplete)), "Simulated vehicle channel mode: auto_complete|accepted_only|retryable_once|rejected")
+	flag.BoolVar(&cfg.SimResponseDelay, "sim-delay", envBool("SIM_RESPONSE_DELAY", false), "Add 1-3s random asynchronous delay to simulated vehicle responses")
 	flag.StringVar(&cfg.TTSMode, "tts", envOr("TTS_MODE", "auto"), "Demo TTS backend: auto|say|qwen|tone")
 	flag.StringVar(&cfg.DashScopeAPIKey, "dashscope-key", strings.TrimSpace(os.Getenv("DASHSCOPE_API_KEY")), "Bailian DashScope API key (enables /voice/audio)")
 	flag.StringVar(&cfg.DashScopeRegion, "dashscope-region", envOr("DASHSCOPE_REGION", "cn-beijing"), "Bailian DashScope region")
@@ -307,6 +309,7 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 	case "sim":
 		simChannel = executor.NewSimulatedChannel(telemetry)
 		simChannel.Mode = simMode
+		simChannel.SetResponseDelay(cfg.SimResponseDelay, executor.DefaultSimResponseDelayMin, executor.DefaultSimResponseDelayMax)
 		channel = simChannel
 	case "business_mcp":
 		bizCh, chErr := executor.NewBusinessMCPChannel(executor.BusinessMCPConfig{
@@ -346,6 +349,15 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 
 	worker := executor.NewWorker("demo-"+rand.Text()[:8], taskStore, cat, channel)
 	worker.OnStage = eventBus.HandleExecutorStage
+	if simChannel != nil {
+		simChannel.OnAsyncReceipt = func(rec executor.VehicleReceipt) {
+			recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := worker.HandleReceipt(recCtx, rec); err != nil {
+				logger.Warn("simulated async receipt failed", "command_id", rec.CommandID, "error", err)
+			}
+		}
+	}
 	worker.OnEvent = func(ev contract.VehicleResultEvent) {
 		logger.Info("vehicle result emitted",
 			"event_id", ev.EventID,
@@ -471,6 +483,7 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 	pubMux.HandleFunc("/healthz", app.handleHealth)
 	pubMux.HandleFunc("/api/session", app.handleSession)
 	pubMux.HandleFunc("/api/config", app.handleAPIConfig)
+	pubMux.HandleFunc("/api/sim/settings", app.handleAPISimSettings)
 	pubMux.HandleFunc("/api/capabilities", app.handleAPICapabilities)
 	pubMux.HandleFunc("/api/state", app.handleAPIState)
 	pubMux.HandleFunc("/api/events/stream", app.handleEventsStream)
@@ -532,6 +545,9 @@ func buildApp(ctx context.Context, cfg config, logger *slog.Logger) (*demoApp, e
 }
 
 func (a *demoApp) Close() error {
+	if a.simChannel != nil {
+		a.simChannel.Close()
+	}
 	if a.db != nil {
 		return a.db.Close()
 	}
@@ -571,20 +587,30 @@ func (a *demoApp) simModeLabel() string {
 	return ""
 }
 
+func (a *demoApp) simResponseDelayState() (enabled bool, minMs, maxMs int64) {
+	if a.simChannel == nil {
+		return false, executor.DefaultSimResponseDelayMin.Milliseconds(), executor.DefaultSimResponseDelayMax.Milliseconds()
+	}
+	en, minD, maxD := a.simChannel.ResponseDelayConfig()
+	return en, minD.Milliseconds(), maxD.Milliseconds()
+}
+
 func (a *demoApp) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	delayEnabled, _, _ := a.simResponseDelayState()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":          "ok",
-		"storage":         a.storageKind,
-		"catalog_mode":    a.cfg.CatalogMode,
-		"catalog_version": a.catalog.Version,
-		"channel_mode":    a.channelMode,
-		"hermes_url":      a.cfg.HermesURL,
-		"voice_enabled":   a.voiceEnabled,
-		"tts_backend":     a.ttsBackend,
-		"tts_voice":       a.ttsVoice,
-		"sim_mode":        a.simModeLabel(),
-		"demo_vehicle":    a.cfg.DemoVehicleID,
+		"status":                     "ok",
+		"storage":                    a.storageKind,
+		"catalog_mode":               a.cfg.CatalogMode,
+		"catalog_version":            a.catalog.Version,
+		"channel_mode":               a.channelMode,
+		"hermes_url":                 a.cfg.HermesURL,
+		"voice_enabled":              a.voiceEnabled,
+		"tts_backend":                a.ttsBackend,
+		"tts_voice":                  a.ttsVoice,
+		"sim_mode":                   a.simModeLabel(),
+		"sim_response_delay_enabled": delayEnabled,
+		"demo_vehicle":               a.cfg.DemoVehicleID,
 	})
 }
 
@@ -682,8 +708,11 @@ func (a *demoApp) handleDebugReceipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	if status == executor.ReceiptCompleted && a.simChannel != nil {
-		a.simChannel.ApplyTelemetry(cmd.VehicleCommand, now)
+	if a.simChannel != nil {
+		a.simChannel.RecordManualReceipt(cmd.CommandID, status, req.Reason, now)
+		if status == executor.ReceiptCompleted {
+			a.simChannel.ApplyTelemetry(cmd.VehicleCommand, now)
+		}
 	}
 	err = a.worker.HandleReceipt(r.Context(), executor.VehicleReceipt{
 		CommandID:    cmd.CommandID,

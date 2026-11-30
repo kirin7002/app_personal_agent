@@ -624,3 +624,81 @@ func TestHVACPowerOnlyPreservesSetpointAndConfirmsWithPowerSignal(t *testing.T) 
 		t.Fatalf("power-only command changed the setpoint: %+v, %v", signals, err)
 	}
 }
+
+func TestSimulatedChannelDelayedAsyncResponse(t *testing.T) {
+	ctx := context.Background()
+	tel := catalog.NewMemoryTelemetry()
+	cat := catalog.NewService(tel)
+	store := tasks.NewMemoryStore(tasks.NewCatalogValidator(cat))
+	channel := NewSimulatedChannel(tel)
+	defer channel.Close()
+
+	// Verify default 1-3s bounds and random sampling range.
+	enabled, minD, maxD := channel.ResponseDelayConfig()
+	if enabled || minD != DefaultSimResponseDelayMin || maxD != DefaultSimResponseDelayMax {
+		t.Fatalf("unexpected default delay config: enabled=%v min=%v max=%v", enabled, minD, maxD)
+	}
+	for range 30 {
+		d := channel.sampleResponseDelayLocked()
+		if d < DefaultSimResponseDelayMin || d > DefaultSimResponseDelayMax {
+			t.Fatalf("sampled delay %v outside [%v, %v]", d, DefaultSimResponseDelayMin, DefaultSimResponseDelayMax)
+		}
+	}
+
+	// Enable a short async delay for deterministic fast testing.
+	channel.SetResponseDelay(true, 60*time.Millisecond, 100*time.Millisecond)
+	worker := NewWorker("test-delayed-sim", store, cat, channel)
+
+	completedCh := make(chan contract.VehicleResultEvent, 1)
+	worker.OnEvent = func(ev contract.VehicleResultEvent) {
+		if ev.Status == contract.Completed {
+			completedCh <- ev
+		}
+	}
+	channel.OnAsyncReceipt = func(rec VehicleReceipt) {
+		if err := worker.HandleReceipt(ctx, rec); err != nil {
+			t.Errorf("async receipt failed: %v", err)
+		}
+	}
+
+	scope := contract.Scope{UserID: "U", SessionID: "S", VehicleID: "V"}
+	now := time.Now().UTC()
+	tel.Set(scope.VehicleID, "window.rear_left", "open", now.Add(-time.Minute))
+	task := seedCommand(t, store, scope, "R-delay", contract.Operation{Device: "window", Tool: "close"}, map[string]any{"position": "rear_left"}, now)
+
+	start := time.Now()
+	if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
+		t.Fatalf("process delayed command: %v, %v", processed, err)
+	}
+	if time.Since(start) >= 50*time.Millisecond {
+		t.Fatalf("SendCommand should return OutcomeAccepted immediately without blocking worker, took %v", time.Since(start))
+	}
+
+	// Immediately after dispatch, status must be executing and telemetry must not be closed yet.
+	cmd, err := store.GetCommand(ctx, task.CommandID)
+	if err != nil || cmd.Status != contract.Executing {
+		t.Fatalf("expected executing before delayed receipt arrives, got %+v %v", cmd, err)
+	}
+	signals, err := tel.ReadSignals(ctx, scope.VehicleID, []string{"window.rear_left"})
+	if err != nil || signals["window.rear_left"].Value != "open" {
+		t.Fatalf("telemetry mutated prematurely before delay elapsed: %+v %v", signals, err)
+	}
+
+	// Wait for the asynchronous delayed receipt to complete the command.
+	select {
+	case ev := <-completedCh:
+		if ev.CommandID != task.CommandID {
+			t.Fatalf("unexpected completed command %q", ev.CommandID)
+		}
+		if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+			t.Fatalf("completed too early (%v), expected >= 60ms delay", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for delayed simulated vehicle receipt")
+	}
+
+	signals, err = tel.ReadSignals(ctx, scope.VehicleID, []string{"window.rear_left"})
+	if err != nil || signals["window.rear_left"].Value != "closed" {
+		t.Fatalf("expected telemetry updated to closed after delayed receipt, got %+v %v", signals, err)
+	}
+}

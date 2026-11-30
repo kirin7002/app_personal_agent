@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kirin7002/app_personal_agent/contract"
+	"github.com/kirin7002/app_personal_agent/vehicle/executor"
 	"github.com/kirin7002/app_personal_agent/vehicle/scheduler"
 	"github.com/kirin7002/app_personal_agent/vehicle/tasks"
 )
@@ -77,19 +79,23 @@ func (a *demoApp) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	profile := a.catalog.Profile(a.cfg.DemoVehicleID)
+	delayEnabled, delayMinMs, delayMaxMs := a.simResponseDelayState()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"storage":         a.storageKind,
-		"catalog_mode":    a.cfg.CatalogMode,
-		"catalog_version": a.catalog.Version,
-		"channel_mode":    a.channelMode,
-		"hermes_url":      a.cfg.HermesURL,
-		"hermes_ready":    a.probeHermesHealth(r.Context()),
-		"voice_enabled":   a.voiceEnabled,
-		"tts_backend":     a.ttsBackend,
-		"sim_mode":        a.simModeLabel(),
-		"debug_enabled":   a.cfg.DebugEndpoints,
+		"storage":                    a.storageKind,
+		"catalog_mode":               a.cfg.CatalogMode,
+		"catalog_version":            a.catalog.Version,
+		"channel_mode":               a.channelMode,
+		"hermes_url":                 a.cfg.HermesURL,
+		"hermes_ready":               a.probeHermesHealth(r.Context()),
+		"voice_enabled":              a.voiceEnabled,
+		"tts_backend":                a.ttsBackend,
+		"sim_mode":                   a.simModeLabel(),
+		"sim_response_delay_enabled": delayEnabled,
+		"sim_response_delay_min_ms":  delayMinMs,
+		"sim_response_delay_max_ms":  delayMaxMs,
+		"debug_enabled":              a.cfg.DebugEndpoints,
 		"default_vehicle": map[string]any{
 			"vehicle_id":     profile.VehicleID,
 			"model":          profile.Model,
@@ -98,6 +104,54 @@ func (a *demoApp) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 			"max_temp_c":     profile.MaxTempC,
 		},
 		"suggestions": defaultDemoSuggestions,
+	})
+}
+
+// handleAPISimSettings serves GET/POST /api/sim/settings to toggle simulated
+// vehicle asynchronous response delay (1-3s random) at runtime from the Web Demo.
+func (a *demoApp) handleAPISimSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	if _, ok := a.authorizeRequest(r); !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodPost {
+		if a.simChannel == nil {
+			http.Error(w, "simulated vehicle channel is not active", http.StatusConflict)
+			return
+		}
+		var req struct {
+			ResponseDelayEnabled *bool `json:"response_delay_enabled"`
+		}
+		dec := json.NewDecoder(io.LimitReader(r.Body, 4<<10))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil || req.ResponseDelayEnabled == nil {
+			http.Error(w, "invalid payload: response_delay_enabled boolean is required", http.StatusBadRequest)
+			return
+		}
+		a.simChannel.SetResponseDelay(*req.ResponseDelayEnabled, executor.DefaultSimResponseDelayMin, executor.DefaultSimResponseDelayMax)
+		if a.logger != nil {
+			a.logger.Info("simulated vehicle response delay updated",
+				"enabled", *req.ResponseDelayEnabled,
+				"min_ms", executor.DefaultSimResponseDelayMin.Milliseconds(),
+				"max_ms", executor.DefaultSimResponseDelayMax.Milliseconds(),
+			)
+		}
+	}
+	delayEnabled, delayMinMs, delayMaxMs := a.simResponseDelayState()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":                         true,
+		"sim_available":              a.simChannel != nil,
+		"sim_mode":                   a.simModeLabel(),
+		"sim_response_delay_enabled": delayEnabled,
+		"sim_response_delay_min_ms":  delayMinMs,
+		"sim_response_delay_max_ms":  delayMaxMs,
 	})
 }
 

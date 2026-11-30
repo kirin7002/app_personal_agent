@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -21,21 +22,36 @@ const (
 	SimUncertainDropped   SimMode = "uncertain_dropped"
 )
 
+const (
+	DefaultSimResponseDelayMin = 1 * time.Second
+	DefaultSimResponseDelayMax = 3 * time.Second
+)
+
 // SimulatedChannel is a deterministic vehicle channel supporting window/HVAC
-// actuation, telemetry updates, and fault injection for H05/H07 verification.
+// actuation, telemetry updates, optional asynchronous response delay, and fault
+// injection for H05/H07/Demo verification.
 type SimulatedChannel struct {
 	Caps                  ChannelCapabilities
 	Mode                  SimMode
 	Telemetry             *catalog.MemoryTelemetry
 	UpdateTelemetryOnSend bool
 	Now                   func() time.Time
+	// OnAsyncReceipt is invoked when a delayed simulated command finishes
+	// actuation asynchronously (e.g. 1-3s random response delay toggle enabled).
+	OnAsyncReceipt func(VehicleReceipt)
 
-	mu             sync.Mutex
-	sentCounts     map[string]int
-	downstreamByID map[string]string
-	statusByCmd    map[string]VehicleReceipt
-	failOnceDone   map[string]bool
-	seq            int
+	mu                   sync.Mutex
+	sentCounts           map[string]int
+	downstreamByID       map[string]string
+	statusByCmd          map[string]VehicleReceipt
+	failOnceDone         map[string]bool
+	seq                  int
+	responseDelayEnabled bool
+	responseDelayMin     time.Duration
+	responseDelayMax     time.Duration
+	delaySampler         func(min, max time.Duration) time.Duration
+	closed               bool
+	pendingTimers        map[*time.Timer]struct{}
 }
 
 func NewSimulatedChannel(tel *catalog.MemoryTelemetry) *SimulatedChannel {
@@ -55,7 +71,111 @@ func NewSimulatedChannel(tel *catalog.MemoryTelemetry) *SimulatedChannel {
 		downstreamByID:        make(map[string]string),
 		statusByCmd:           make(map[string]VehicleReceipt),
 		failOnceDone:          make(map[string]bool),
+		responseDelayMin:      DefaultSimResponseDelayMin,
+		responseDelayMax:      DefaultSimResponseDelayMax,
+		pendingTimers:         make(map[*time.Timer]struct{}),
 	}
+}
+
+// SetResponseDelay configures whether simulated auto-complete responses arrive
+// asynchronously after a random delay in [minDelay, maxDelay].
+func (s *SimulatedChannel) SetResponseDelay(enabled bool, minDelay, maxDelay time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if minDelay <= 0 && maxDelay <= 0 {
+		minDelay = DefaultSimResponseDelayMin
+		maxDelay = DefaultSimResponseDelayMax
+	}
+	if minDelay < 0 {
+		minDelay = 0
+	}
+	if maxDelay < minDelay {
+		maxDelay = minDelay
+	}
+	s.responseDelayEnabled = enabled
+	s.responseDelayMin = minDelay
+	s.responseDelayMax = maxDelay
+}
+
+// ResponseDelayConfig reports the active simulated vehicle response delay settings.
+func (s *SimulatedChannel) ResponseDelayConfig() (enabled bool, minDelay, maxDelay time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	minDelay, maxDelay = s.responseDelayMin, s.responseDelayMax
+	if minDelay <= 0 && maxDelay <= 0 {
+		minDelay, maxDelay = DefaultSimResponseDelayMin, DefaultSimResponseDelayMax
+	}
+	return s.responseDelayEnabled, minDelay, maxDelay
+}
+
+// Close cancels any in-flight simulated response timers cleanly.
+func (s *SimulatedChannel) Close() {
+	s.mu.Lock()
+	s.closed = true
+	timers := make([]*time.Timer, 0, len(s.pendingTimers))
+	for t := range s.pendingTimers {
+		timers = append(timers, t)
+	}
+	clear(s.pendingTimers)
+	s.mu.Unlock()
+	for _, t := range timers {
+		t.Stop()
+	}
+}
+
+func (s *SimulatedChannel) sampleResponseDelayLocked() time.Duration {
+	minDelay, maxDelay := s.responseDelayMin, s.responseDelayMax
+	if minDelay <= 0 && maxDelay <= 0 {
+		minDelay, maxDelay = DefaultSimResponseDelayMin, DefaultSimResponseDelayMax
+	}
+	if maxDelay < minDelay {
+		maxDelay = minDelay
+	}
+	if s.delaySampler != nil {
+		return s.delaySampler(minDelay, maxDelay)
+	}
+	if maxDelay == minDelay {
+		return minDelay
+	}
+	span := int64(maxDelay - minDelay)
+	return minDelay + time.Duration(rand.Int64N(span+1))
+}
+
+func (s *SimulatedChannel) scheduleDelayedCompletionLocked(cmd contract.VehicleCommand, downstreamID string, delay time.Duration) {
+	if s.closed {
+		return
+	}
+	if s.pendingTimers == nil {
+		s.pendingTimers = make(map[*time.Timer]struct{})
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		delete(s.pendingTimers, timer)
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		if existing, ok := s.statusByCmd[cmd.CommandID]; ok && existing.Status != ReceiptAccepted {
+			s.mu.Unlock()
+			return
+		}
+		doneAt := s.now()
+		s.applyTelemetryLocked(cmd, doneAt)
+		rec := VehicleReceipt{
+			CommandID:    cmd.CommandID,
+			DownstreamID: downstreamID,
+			Status:       ReceiptCompleted,
+			OccurredAt:   doneAt,
+		}
+		s.statusByCmd[cmd.CommandID] = rec
+		cb := s.OnAsyncReceipt
+		s.mu.Unlock()
+		if cb != nil {
+			cb(rec)
+		}
+	})
+	s.pendingTimers[timer] = struct{}{}
 }
 
 func (s *SimulatedChannel) now() time.Time {
@@ -102,6 +222,14 @@ func (s *SimulatedChannel) SendCommand(_ context.Context, cmd contract.VehicleCo
 			s.failOnceDone[cmd.CommandID] = true
 			return SendResponse{Kind: OutcomeRetryableError, DownstreamID: downstreamID, Reason: "transient gateway timeout"}, nil
 		}
+		if s.responseDelayEnabled {
+			s.statusByCmd[cmd.CommandID] = VehicleReceipt{
+				CommandID: cmd.CommandID, DownstreamID: downstreamID,
+				Status: ReceiptAccepted, OccurredAt: now,
+			}
+			s.scheduleDelayedCompletionLocked(cmd, downstreamID, s.sampleResponseDelayLocked())
+			return SendResponse{Kind: OutcomeAccepted, DownstreamID: downstreamID}, nil
+		}
 		s.applyTelemetryLocked(cmd, now)
 		s.statusByCmd[cmd.CommandID] = VehicleReceipt{
 			CommandID: cmd.CommandID, DownstreamID: downstreamID,
@@ -130,6 +258,14 @@ func (s *SimulatedChannel) SendCommand(_ context.Context, cmd contract.VehicleCo
 		return SendResponse{Kind: OutcomeUncertain, DownstreamID: downstreamID, Reason: "ambiguous transport timeout"}, nil
 
 	default: // SimAutoComplete
+		if s.responseDelayEnabled {
+			s.statusByCmd[cmd.CommandID] = VehicleReceipt{
+				CommandID: cmd.CommandID, DownstreamID: downstreamID,
+				Status: ReceiptAccepted, OccurredAt: now,
+			}
+			s.scheduleDelayedCompletionLocked(cmd, downstreamID, s.sampleResponseDelayLocked())
+			return SendResponse{Kind: OutcomeAccepted, DownstreamID: downstreamID}, nil
+		}
 		s.applyTelemetryLocked(cmd, now)
 		s.statusByCmd[cmd.CommandID] = VehicleReceipt{
 			CommandID: cmd.CommandID, DownstreamID: downstreamID,
@@ -153,6 +289,19 @@ func (s *SimulatedChannel) QueryCommand(_ context.Context, commandID, downstream
 		}
 	}
 	return VehicleReceipt{}, false, nil
+}
+
+// RecordManualReceipt updates the simulated channel's tracked receipt status so
+// any pending delayed timer does not overwrite a manually injected debug outcome.
+func (s *SimulatedChannel) RecordManualReceipt(commandID string, status ReceiptStatus, reason string, occurredAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec := s.statusByCmd[commandID]
+	rec.CommandID = commandID
+	rec.Status = status
+	rec.Reason = reason
+	rec.OccurredAt = occurredAt
+	s.statusByCmd[commandID] = rec
 }
 
 // ApplyTelemetry simulates the vehicle finishing actuation and reporting fresh telemetry.

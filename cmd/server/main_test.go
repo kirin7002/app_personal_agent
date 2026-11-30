@@ -901,3 +901,106 @@ func TestBusinessMCPChannelStartupAndReceiptWebhook(t *testing.T) {
 		t.Fatalf("expected 401 on unauthenticated /vehicle/receipt, got %d", rResp.StatusCode)
 	}
 }
+
+func TestAPISimSettingsToggleResponseDelay(t *testing.T) {
+	ctx := context.Background()
+	hermesStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer hermesStub.Close()
+
+	const demoToken = "sim-settings-token"
+	cfg := config{
+		SQLitePath:      filepath.Join(t.TempDir(), "sim-settings.sqlite"),
+		HermesURL:       hermesStub.URL,
+		HermesAPIKey:    "hermes-key",
+		MCPServiceToken: "mcp-token",
+		DemoAuthToken:   demoToken,
+		DemoUserID:      "demo-user",
+		DemoVehicleID:   "sim-car",
+		PromptFile:      filepath.Join("..", "..", "hermes", "prompts", "vehicle_system_prompt.md"),
+		SimMode:         "auto_complete",
+		TTSMode:         "tone",
+	}
+	app, err := buildApp(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildApp: %v", err)
+	}
+	defer app.Close()
+
+	pubSrv := httptest.NewServer(app.publicHandler)
+	defer pubSrv.Close()
+
+	// Embedded Web Demo HTML exposes the response delay toggle switch.
+	indexResp, err := http.Get(pubSrv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBytes, _ := io.ReadAll(indexResp.Body)
+	indexResp.Body.Close()
+	if !strings.Contains(string(indexBytes), `id="simDelayToggle"`) {
+		t.Fatalf("expected simDelayToggle switch in index.html")
+	}
+
+	doJSON := func(method, path, body string) (int, map[string]any) {
+		t.Helper()
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, pubSrv.URL+path, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+demoToken)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// Default config reports disabled 1000-3000ms delay.
+	status, cfgResp := doJSON(http.MethodGet, "/api/config", "")
+	if status != http.StatusOK || cfgResp["sim_response_delay_enabled"] != false ||
+		cfgResp["sim_response_delay_min_ms"] != float64(1000) || cfgResp["sim_response_delay_max_ms"] != float64(3000) {
+		t.Fatalf("unexpected default /api/config delay fields: status=%d body=%+v", status, cfgResp)
+	}
+
+	// Enable 1-3s random delay via POST /api/sim/settings.
+	status, setResp := doJSON(http.MethodPost, "/api/sim/settings", `{"response_delay_enabled":true}`)
+	if status != http.StatusOK || setResp["sim_response_delay_enabled"] != true {
+		t.Fatalf("unexpected POST /api/sim/settings enable response: status=%d body=%+v", status, setResp)
+	}
+	enabled, minD, maxD := app.simChannel.ResponseDelayConfig()
+	if !enabled || minD != time.Second || maxD != 3*time.Second {
+		t.Fatalf("simulator delay not updated: enabled=%v min=%v max=%v", enabled, minD, maxD)
+	}
+
+	// /api/config and /healthz reflect the live toggle state.
+	status, cfgResp = doJSON(http.MethodGet, "/api/config", "")
+	if status != http.StatusOK || cfgResp["sim_response_delay_enabled"] != true {
+		t.Fatalf("expected /api/config to reflect enabled delay: status=%d body=%+v", status, cfgResp)
+	}
+	status, healthResp := doJSON(http.MethodGet, "/healthz", "")
+	if status != http.StatusOK || healthResp["sim_response_delay_enabled"] != true {
+		t.Fatalf("expected /healthz to reflect enabled delay: status=%d body=%+v", status, healthResp)
+	}
+
+	// Disable again.
+	status, setResp = doJSON(http.MethodPost, "/api/sim/settings", `{"response_delay_enabled":false}`)
+	if status != http.StatusOK || setResp["sim_response_delay_enabled"] != false {
+		t.Fatalf("unexpected POST /api/sim/settings disable response: status=%d body=%+v", status, setResp)
+	}
+}

@@ -68,6 +68,8 @@ const state = {
   sseRetryTimer: null,
   busy: false,
   needsAuth: false,
+  simResponseDelayEnabled: false,
+  simDelayBusy: false,
 
   // Voice controller (loaded lazily from ./voice-client.js in W06)
   voiceClient: null,
@@ -883,6 +885,60 @@ function renderVehiclePanel() {
   }
 }
 
+function renderSimDelayControl() {
+  const cfg = state.config || {};
+  const isSim = !cfg.channel_mode || cfg.channel_mode === 'sim';
+  const baseLabel = SIM_MODE_LABELS[cfg.sim_mode] || cfg.sim_mode || '自动回执';
+  const delayOn = isSim && Boolean(state.simResponseDelayEnabled);
+  const simLabel = delayOn ? `${baseLabel} · 1-3s` : baseLabel;
+
+  setStatusDot('simDot', 'simStatus', 'ready', simLabel);
+  if ($('simModeBadge')) {
+    $('simModeBadge').textContent = simLabel;
+    $('simModeBadge').classList.toggle('manual', cfg.sim_mode === 'accepted_only');
+  }
+
+  const toggle = $('simDelayToggle');
+  const hint = $('simDelayHint');
+  if (toggle) {
+    toggle.checked = delayOn;
+    toggle.setAttribute('aria-checked', String(delayOn));
+    toggle.disabled = !isSim || state.simDelayBusy;
+    toggle.closest('.sim-switch-row')?.classList.toggle('disabled', !isSim);
+  }
+  if (hint) {
+    if (!isSim) {
+      hint.textContent = '当前为外部通道，仅模拟车端可用';
+    } else if (delayOn) {
+      hint.textContent = '开启：先下发受理，1–3s 后随机回执';
+    } else {
+      hint.textContent = '关闭：指令下发后即时回执';
+    }
+  }
+}
+
+async function setSimResponseDelay(enabled) {
+  if (state.simDelayBusy) return;
+  state.simDelayBusy = true;
+  renderSimDelayControl();
+  try {
+    const res = await apiFetch('/api/sim/settings', {
+      method: 'POST',
+      body: { response_delay_enabled: Boolean(enabled) },
+    });
+    state.simResponseDelayEnabled = Boolean(res?.sim_response_delay_enabled);
+    if (state.config) {
+      state.config.sim_response_delay_enabled = state.simResponseDelayEnabled;
+    }
+    toast(state.simResponseDelayEnabled ? '已开启车端响应 1–3s 随机延迟' : '已关闭车端响应随机延迟');
+  } catch (err) {
+    toast(`切换车端延迟失败：${err.message}`);
+  } finally {
+    state.simDelayBusy = false;
+    renderSimDelayControl();
+  }
+}
+
 async function sendDebugReceipt(commandId, status, button) {
   if (button) button.disabled = true;
   try {
@@ -1180,10 +1236,8 @@ async function loadConfig() {
     cfg.voice_enabled ? (state.voiceConnected ? '已连接' : '已就绪 · 待连接') : '未配置 Key'
   );
 
-  const simLabel = SIM_MODE_LABELS[cfg.sim_mode] || cfg.sim_mode || '自动回执';
-  setStatusDot('simDot', 'simStatus', 'ready', simLabel);
-  $('simModeBadge').textContent = simLabel;
-  $('simModeBadge').classList.toggle('manual', cfg.sim_mode === 'accepted_only');
+  state.simResponseDelayEnabled = Boolean(cfg.sim_response_delay_enabled);
+  renderSimDelayControl();
 
   const model = cfg.default_vehicle?.model || 'EV-SUV-2026';
   const vid = state.session?.vehicle_id || cfg.default_vehicle?.vehicle_id || 'sim-car';
@@ -1637,8 +1691,14 @@ function wireEvents() {
     $('vehiclePanel').classList.remove('open');
     $('toggleVehiclePanel').setAttribute('aria-expanded', 'false');
   });
+  $('simDelayToggle')?.addEventListener('change', (e) => {
+    setSimResponseDelay(e.target.checked);
+  });
   $('reconnectBtn').addEventListener('click', async () => {
-    await refreshState().catch((e) => toast(e.message));
+    await Promise.all([
+      loadConfig().catch(() => {}),
+      refreshState().catch((e) => toast(e.message)),
+    ]);
     connectEventStream();
     toast('已重新同步状态与 SSE');
   });
