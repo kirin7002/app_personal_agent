@@ -196,3 +196,82 @@ func TestVC05AcceptedFeedbackAndFastTerminalMerge(t *testing.T) {
 		t.Fatalf("expected concise progress and completion announcements, got %v", spokenSlow)
 	}
 }
+
+type batchFastMergeBackend struct {
+	vc05RecordingBackend
+	dispatchEvents []contract.VehicleResultEvent
+}
+
+func (b *batchFastMergeBackend) ListVehicleDispatchEvents(_ context.Context, _ contract.Scope, _ time.Time) ([]contract.VehicleResultEvent, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]contract.VehicleResultEvent(nil), b.dispatchEvents...), nil
+}
+
+func TestBatchFeedbackPrefersCompletedResultsOverRedundantDispatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	now := time.Now().UTC()
+	backend := &batchFastMergeBackend{}
+	backend.onTurn = func(scope contract.Scope, turn contract.VehicleTurn, b *vc05RecordingBackend) contract.SpeechReply {
+		b.mu.Lock()
+		backend.dispatchEvents = []contract.VehicleResultEvent{
+			{
+				Scope: scope, Operation: contract.Operation{Device: "hvac", Tool: "ac_ctrl"},
+				EventID: "C1:dispatch_accepted", RequestID: turn.RequestID, TaskID: "T1", CommandID: "C1",
+				Status: contract.DispatchAccepted, BatchSize: 2, Params: map[string]any{"power": "on"}, OccurredAt: now,
+			},
+			{
+				Scope: scope, Operation: contract.Operation{Device: "window", Tool: "car_window_ctrl"},
+				EventID: "C2:dispatch_accepted", RequestID: turn.RequestID, TaskID: "T2", CommandID: "C2",
+				Status: contract.DispatchAccepted, BatchSize: 2, Params: map[string]any{"open_pct": "0"}, OccurredAt: now,
+			},
+		}
+		b.results = []contract.VehicleResultEvent{
+			{
+				Scope: scope, Operation: contract.Operation{Device: "hvac", Tool: "ac_ctrl"},
+				EventID: "C1:completed", RequestID: turn.RequestID, TaskID: "T1", CommandID: "C1",
+				Status: contract.Completed, BatchSize: 2, Params: map[string]any{"power": "on"}, OccurredAt: now,
+			},
+			{
+				Scope: scope, Operation: contract.Operation{Device: "window", Tool: "car_window_ctrl"},
+				EventID: "C2:completed", RequestID: turn.RequestID, TaskID: "T2", CommandID: "C2",
+				Status: contract.Completed, BatchSize: 2, Params: map[string]any{"open_pct": "0"}, OccurredAt: now,
+			},
+		}
+		b.mu.Unlock()
+		return contract.SpeechReply{
+			VoiceTurnID: turn.VoiceTurnID,
+			RequestID:   turn.RequestID,
+			Status:      contract.PendingDispatch,
+			BatchSize:   2,
+		}
+	}
+
+	srv := httptest.NewServer(&Gateway{
+		Auth:               backend,
+		Media:              &fakeFactory{},
+		Turns:              backend,
+		Pending:            backend,
+		Results:            backend,
+		TTS:                backend,
+		ResultPollInterval: 20 * time.Millisecond,
+	})
+	defer srv.Close()
+
+	sock, gen := dial(t, ctx, srv)
+	utterance(t, ctx, sock, gen, "turn-batch-fast", 1)
+	_ = until(t, ctx, sock, contract.SpeechReplyEvent)
+	stop := until(t, ctx, sock, contract.PlaybackStop)
+	if stop.Reason != "completed" {
+		t.Fatalf("expected merged batch result playback stop, got %+v", stop)
+	}
+	// Allow one extra poll cycle to confirm superseded dispatch events are never replayed.
+	time.Sleep(60 * time.Millisecond)
+
+	spoken := backend.Spoken()
+	if len(spoken) != 1 || spoken[0] != "空调已打开，车窗已关闭。" {
+		t.Fatalf("expected single merged terminal announcement without redundant dispatch playback, got %v", spoken)
+	}
+}

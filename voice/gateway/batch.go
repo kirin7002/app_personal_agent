@@ -46,13 +46,20 @@ func (c *connection) playBatchFeedback(ctx context.Context, since time.Time, dis
 	add(results, false)
 	for _, requestID := range order {
 		batch := batches[requestID]
+		pending, members, oldest := c.pendingDispatchFeedback(ctx, since, batch.dispatch)
+		if len(batch.results) == batch.size {
+			id, text := c.batchPlayback(requestID, "result", batch.results, batch.dispatch)
+			if c.startResultFeedback(ctx, since, id, requestID, "", "", text, members...) {
+				return
+			}
+			continue
+		}
 		covered := len(batch.dispatch)
 		for commandID := range batch.results {
 			if _, ok := batch.dispatch[commandID]; !ok {
 				covered++
 			}
 		}
-		pending, members, oldest := c.pendingDispatchFeedback(ctx, since, batch.dispatch)
 		mergeWindow := c.gateway.FastResultMergeWindow
 		if mergeWindow <= 0 {
 			mergeWindow = 150 * time.Millisecond
@@ -60,12 +67,6 @@ func (c *connection) playBatchFeedback(ctx context.Context, since time.Time, dis
 		if len(pending) > 0 && (covered >= batch.size || time.Since(oldest) >= mergeWindow) {
 			id, text := c.batchPlayback(requestID, "dispatch", pending, nil)
 			if c.startResultFeedback(ctx, since, id, requestID, "", "", text, members...) {
-				return
-			}
-		}
-		if len(batch.results) == batch.size {
-			id, text := c.batchPlayback(requestID, "result", batch.results, batch.dispatch)
-			if c.startResultFeedback(ctx, since, id, requestID, "", "", text) {
 				return
 			}
 		}

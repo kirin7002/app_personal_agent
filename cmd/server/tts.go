@@ -230,63 +230,109 @@ func validateQwenSpoken(expected, spoken string, authoritative bool) error {
 }
 
 func (t *qwenReadAloudTTS) Synthesize(ctx context.Context, text string, emit func([]byte) error) error {
-	hint := t.nextStyleHint(ctx, text)
 	authoritative := contract.IsAuthoritativeSpeech(ctx)
-	if authoritative {
-		hint += "\n【业务播报原句】逐字说出原句，语气自然，不增删或改写词句。"
-	}
 
-	// Check the transcript before playing the audio, especially for command states.
-	audio, spoken, err := collectQwenAudio(func(cb func([]byte) error) (string, error) {
-		return t.speak(ctx, text, hint, cb)
-	})
-	if err == nil {
-		err = validateQwenSpoken(text, spoken, authoritative)
-	}
-	if err == nil {
-		return emitPCMChunks(audio, 4800, emit)
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if t.logger != nil {
-		t.logger.Warn("qwen tts initial attempt rejected",
-			"error", err,
-			"authoritative", authoritative,
-			"spoken_runes", utf8.RuneCountInString(spoken),
-		)
-	}
-
-	retryText := text
-	if !authoritative && !shortSpokenText(text) {
-		retryText = "详细结果放在屏幕上了。"
-	}
-	if t.readAloud != nil {
-		retryAudio, retrySpoken, retryErr := collectQwenAudio(func(cb func([]byte) error) (string, error) {
-			return t.readAloud(ctx, retryText, cb)
+	// Non-authoritative replies (capability overview, weather, search, general chat) stream
+	// PCM chunks directly as they arrive from Qwen so time-to-first-audio stays ~1s instead of
+	// waiting for the full utterance to finish synthesizing.
+	if !authoritative {
+		hint := t.nextStyleHint(ctx, text)
+		const maxAudioBytes = 24000 * 2 * 20
+		var emittedBytes int
+		spoken, err := t.speak(ctx, text, hint, func(pcm []byte) error {
+			if emittedBytes+len(pcm) > maxAudioBytes {
+				return errors.New("Qwen voice response is too long")
+			}
+			if err := emit(pcm); err != nil {
+				return err
+			}
+			emittedBytes += len(pcm)
+			return nil
 		})
-		if retryErr == nil {
-			retryErr = validateQwenSpoken(retryText, retrySpoken, authoritative)
+		if err == nil && emittedBytes > 0 {
+			return nil
 		}
-		if retryErr == nil {
-			return emitPCMChunks(retryAudio, 4800, emit)
+		if emittedBytes > 0 {
+			// Audio has already been streamed to the player; never splice a second utterance.
+			if t.logger != nil && ctx.Err() == nil {
+				t.logger.Warn("qwen tts stream ended early", "error", err, "emitted_bytes", emittedBytes, "spoken_runes", utf8.RuneCountInString(spoken))
+			}
+			return err
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if t.logger != nil {
-			t.logger.Warn("qwen tts same-voice retry failed",
-				"error", retryErr,
-				"authoritative", authoritative,
-				"spoken_runes", utf8.RuneCountInString(retrySpoken),
-			)
+		if err == nil {
+			err = errors.New("Qwen voice response is missing audio")
 		}
-		err = retryErr
-	}
-	if t.fallback == nil {
+		if t.logger != nil {
+			t.logger.Warn("qwen tts stream failed before first audio", "error", err)
+		}
+		retryText := text
+		if !shortSpokenText(text) {
+			retryText = "详细结果放在屏幕上了。"
+		}
+		if t.readAloud != nil {
+			retryAudio, retrySpoken, retryErr := collectQwenAudio(func(cb func([]byte) error) (string, error) {
+				return t.readAloud(ctx, retryText, cb)
+			})
+			if retryErr == nil && shortSpokenText(retrySpoken) {
+				return emitPCMChunks(retryAudio, 4800, emit)
+			}
+			if retryErr != nil {
+				err = retryErr
+			}
+		}
+		if t.fallback != nil {
+			return t.fallback.Synthesize(ctx, retryText, emit)
+		}
 		return err
 	}
-	return t.fallback.Synthesize(ctx, retryText, emit)
+
+	// Authoritative vehicle state announcements go directly to strict verbatim ProbeReadAloud
+	// (avoiding a wasted SpeakWithStyle round-trip that paraphrases command states) and verify
+	// the transcript before playing so fabricated completions or wrong numbers can never speak.
+	attempt := func() ([]byte, string, error) {
+		if t.readAloud != nil {
+			return collectQwenAudio(func(cb func([]byte) error) (string, error) {
+				return t.readAloud(ctx, text, cb)
+			})
+		}
+		hint := t.nextStyleHint(ctx, text) + "\n【业务播报原句】逐字说出原句，语气自然，不增删或改写词句。"
+		return collectQwenAudio(func(cb func([]byte) error) (string, error) {
+			return t.speak(ctx, text, hint, cb)
+		})
+	}
+
+	var lastErr error
+	maxAttempts := 1
+	if t.readAloud != nil {
+		maxAttempts = 2
+	}
+	for i := range maxAttempts {
+		audio, spoken, err := attempt()
+		if err == nil {
+			err = validateQwenSpoken(text, spoken, true)
+		}
+		if err == nil {
+			return emitPCMChunks(audio, 4800, emit)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		lastErr = err
+		if t.logger != nil {
+			t.logger.Warn("qwen tts authoritative attempt rejected",
+				"attempt", i+1,
+				"error", err,
+				"spoken_runes", utf8.RuneCountInString(spoken),
+			)
+		}
+	}
+	if t.fallback != nil {
+		return t.fallback.Synthesize(ctx, text, emit)
+	}
+	return lastErr
 }
 
 // toneTTS is a cross-platform fallback emitting a soft 0.35s 440 Hz 24 kHz mono

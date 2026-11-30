@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -15,68 +16,114 @@ func (f ttsFallbackStub) Synthesize(ctx context.Context, text string, emit func(
 	return f(ctx, text, emit)
 }
 
-func TestQwenTTSUsesConciseSpeechAndPreservesCommandStates(t *testing.T) {
+func TestQwenTTSStreamsNonAuthoritativeRepliesImmediately(t *testing.T) {
 	longText := strings.Repeat("这里还有关于车辆状态的详细背景。", 20)
+	var emitted []byte
+	streamedDuringSpeak := false
+	tts := &qwenReadAloudTTS{
+		speak: func(_ context.Context, _ string, _ string, pcm func([]byte) error) (string, error) {
+			if err := pcm([]byte{1, 2}); err != nil {
+				return "", err
+			}
+			streamedDuringSpeak = len(emitted) == 2
+			if err := pcm([]byte{3, 4}); err != nil {
+				return "", err
+			}
+			return "左后窗关着，其他窗户的状态在屏幕上。", nil
+		},
+		readAloud: func(_ context.Context, _ string, _ func([]byte) error) (string, error) {
+			t.Fatal("readAloud should not be called when streaming succeeds")
+			return "", nil
+		},
+	}
+	if err := tts.Synthesize(context.Background(), longText, func(pcm []byte) error {
+		emitted = append(emitted, pcm...)
+		return nil
+	}); err != nil {
+		t.Fatalf("Synthesize: %v", err)
+	}
+	if !streamedDuringSpeak {
+		t.Fatal("expected non-authoritative PCM chunks to stream immediately before response.done")
+	}
+	if string(emitted) != string([]byte{1, 2, 3, 4}) {
+		t.Fatalf("unexpected audio: %v", emitted)
+	}
+}
+
+func TestQwenTTSRetriesBeforeFirstAudioOnStreamFailure(t *testing.T) {
+	longText := strings.Repeat("这里还有关于车辆状态的详细背景。", 20)
+	var emitted []byte
+	var retryText string
+	tts := &qwenReadAloudTTS{
+		speak: func(_ context.Context, _ string, _ string, _ func([]byte) error) (string, error) {
+			return "", errors.New("upstream reset before audio")
+		},
+		readAloud: func(_ context.Context, text string, pcm func([]byte) error) (string, error) {
+			retryText = text
+			if err := pcm([]byte{5, 6}); err != nil {
+				return "", err
+			}
+			return text, nil
+		},
+		fallback: ttsFallbackStub(func(_ context.Context, _ string, _ func([]byte) error) error {
+			t.Fatal("unexpected fallback to a different TTS voice")
+			return nil
+		}),
+	}
+	if err := tts.Synthesize(context.Background(), longText, func(pcm []byte) error {
+		emitted = append(emitted, pcm...)
+		return nil
+	}); err != nil {
+		t.Fatalf("Synthesize: %v", err)
+	}
+	if retryText != "详细结果放在屏幕上了。" || string(emitted) != string([]byte{5, 6}) {
+		t.Fatalf("retry=%q audio=%v", retryText, emitted)
+	}
+}
+
+func TestQwenTTSAuthoritativeUsesDirectVerbatimReadAloudAndValidatesBeforePlayback(t *testing.T) {
 	cases := []struct {
-		name, text, spoken, wantFallback string
-		authoritative                    bool
+		name, text, firstSpoken string
+		wantAttempts            int
 	}{
 		{
-			name: "concise summary", text: longText,
-			spoken: "左后窗关着，其他窗户的状态在屏幕上。",
+			name: "punctuation can vary", text: "车窗关好了。", firstSpoken: "车窗关好了！",
+			wantAttempts: 1,
 		},
 		{
-			name: "concise summary with paragraph break", text: longText,
-			spoken: "我是车载语音助手，能帮你控制空调、车窗，查天气和搜资料。\n\n想操作什么，直接说就行。",
+			name: "internal clause punctuation can vary", text: "正在处理，稍等一下。", firstSpoken: "正在处理稍等一下。",
+			wantAttempts: 1,
 		},
 		{
-			name: "natural two sentence summary", text: longText,
-			spoken: "我这边只能控制空调和车窗，也能查天气、搜资料，没法设置闹钟或提醒，泡面这事得靠你自己的手机闹钟了。如果是车内的事，比如到点自动开空调，我可以帮你设定时车控。",
+			name: "reject fabricated completion and retry verbatim", text: "正在处理，稍等一下。",
+			firstSpoken: "已经关好了。", wantAttempts: 2,
 		},
 		{
-			name: "long summary retries with same-voice summary without reading detail", text: longText,
-			spoken: longText, wantFallback: "详细结果放在屏幕上了。",
-		},
-		{
-			name: "punctuation can vary", text: "车窗关好了。", spoken: "车窗关好了！",
-			authoritative: true,
-		},
-		{
-			name: "internal clause punctuation can vary", text: "正在处理，稍等一下。", spoken: "正在处理稍等一下。",
-			authoritative: true,
-		},
-		{
-			name: "reject a fabricated completion", text: "正在处理，稍等一下。",
-			spoken: "已经关好了。", wantFallback: "正在处理，稍等一下。", authoritative: true,
-		},
-		{
-			name: "reject changed target temperatures", text: "现在设的是22.5度。",
-			spoken: "现在设的是225度。", wantFallback: "现在设的是22.5度。", authoritative: true,
+			name: "reject changed target temperatures and retry verbatim", text: "现在设的是22.5度。",
+			firstSpoken: "现在设的是225度。", wantAttempts: 2,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			if tc.authoritative {
-				ctx = contract.WithAuthoritativeSpeech(ctx)
-			}
+			ctx := contract.WithAuthoritativeSpeech(context.Background())
 			var emitted []byte
-			var retryText string
+			attempts := 0
 			tts := &qwenReadAloudTTS{
-				speak: func(_ context.Context, _ string, hint string, pcm func([]byte) error) (string, error) {
-					if tc.authoritative && !strings.Contains(hint, "业务播报原句") {
-						t.Fatal("missing instruction to preserve authoritative wording")
-					}
-					if err := pcm([]byte{1, 2}); err != nil {
-						return "", err
-					}
-					if len(emitted) != 0 {
-						t.Fatal("audio was sent to the player before validation")
-					}
-					return tc.spoken, nil
+				speak: func(_ context.Context, _ string, _ string, _ func([]byte) error) (string, error) {
+					t.Fatal("authoritative speech should go directly to readAloud without calling SpeakWithStyle")
+					return "", nil
 				},
 				readAloud: func(_ context.Context, text string, pcm func([]byte) error) (string, error) {
-					retryText = text
+					attempts++
+					if attempts == 1 {
+						if err := pcm([]byte{1, 2}); err != nil {
+							return "", err
+						}
+						if len(emitted) != 0 {
+							t.Fatal("authoritative audio was sent to the player before validation")
+						}
+						return tc.firstSpoken, nil
+					}
 					if err := pcm([]byte{5, 6}); err != nil {
 						return "", err
 					}
@@ -92,11 +139,11 @@ func TestQwenTTSUsesConciseSpeechAndPreservesCommandStates(t *testing.T) {
 				return nil
 			})
 			wantPCM := []byte{1, 2}
-			if tc.wantFallback != "" {
+			if tc.wantAttempts == 2 {
 				wantPCM = []byte{5, 6}
 			}
-			if err != nil || retryText != tc.wantFallback || string(emitted) != string(wantPCM) {
-				t.Fatalf("audio=%v retry=%q err=%v", emitted, retryText, err)
+			if err != nil || attempts != tc.wantAttempts || string(emitted) != string(wantPCM) {
+				t.Fatalf("attempts=%d audio=%v err=%v", attempts, emitted, err)
 			}
 		})
 	}
